@@ -1,15 +1,17 @@
 #!/bin/bash
 # Runs the cbf_benchmark batches of one experiment of README_EXPERIMENTS.md.
 #
-#   run_experiment.sh h1h2|h3|h4|ablation|psf [extra cbf_benchmark options, e.g. --map maps/robot/map.yaml]
+#   run_experiment.sh h1h2|h3|h3reach|h4|psftime|ablation|kappa|psf [extra cbf_benchmark options, e.g. --map maps/robot/map.yaml]
 #
 # Environment (all optional):
 #   BENCH    benchmark command (default: ros2 run cbf_rrt_planner cbf_benchmark)
 #   OUT_DIR  results directory (default: src/cbf_rrt_planner/benchmark/experiments)
-#   GOALS    goals per batch (default 20)
-#   RUNS     seeds per goal and configuration (default 10)
-#   TAG      label of the machine, h4 only (default laptop)
+#   GOALS    goals per batch (default 20; h3reach: 300)
+#   RUNS     seeds per goal and configuration (default 10; h3reach: 1)
+#   TAG      label of the machine, h4 and psftime only (default laptop)
 #   PSF      PSF source, h4 only (default constant, the one H4 is about)
+#   KAPPAS   kappa values of the kappa sweep (default "0.5 1 2 5 10")
+#   MAPS     maps of psftime (default "maps/map.yaml maps/map_u.yaml")
 # The extra options go first, so the settings of the experiment itself always win.
 set -e
 
@@ -17,6 +19,8 @@ exp="$1"
 shift || true
 BENCH="${BENCH:-ros2 run cbf_rrt_planner cbf_benchmark}"
 OUT_DIR="${OUT_DIR:-src/cbf_rrt_planner/benchmark/experiments}"
+REACH_GOALS="${GOALS:-300}"
+REACH_RUNS="${RUNS:-1}"
 GOALS="${GOALS:-20}"
 RUNS="${RUNS:-10}"
 
@@ -57,6 +61,30 @@ case "$exp" in
             done
         done
         ;;
+    h3reach)
+        # goals drawn uniformly over the whole free space reachable with the minimal radius (no
+        # clearance band), so the share of goals lost at a larger radius is not fixed by the
+        # choice of the band; goal_clearance of every row gives the curve over the wall distance
+        fresh "$OUT_DIR/h3reach.csv"
+        common=("$@" --set psf_source=constant --set inflation=true --goal-inflation 0.22
+                --random-goals "$REACH_GOALS" --runs "$REACH_RUNS" --out "$OUT_DIR/h3reach.csv" --tag uniform)
+        $BENCH "${common[@]}" --set inflation_robot_size=0.22 --c 0.8 --baseline
+        for r in 0.3 0.4 0.5 0.6 0.7 0.8; do
+            $BENCH "${common[@]}" --set inflation_robot_size=$r --baseline-only
+        done
+        ;;
+    psftime)
+        # PSF generation time only, both sources on both maps; two rounds of 5 repeats with the
+        # sources alternating, so a slow drift of the machine affects both sources alike
+        for map in ${MAPS:-maps/map.yaml maps/map_u.yaml}; do
+            for round in 1 2; do
+                for src in centroid constant; do
+                    $BENCH "$@" --map "$map" --set psf_source=$src --random-goals 0 --psf-repeats 5 \
+                        --psf-log "$OUT_DIR/psf_times.csv" --tag "${TAG:-laptop}"
+                done
+            done
+        done
+        ;;
     h4)
         # timing only: few plans, but the PSF is generated 10 times
         $BENCH "$@" --set psf_source="${PSF:-constant}" --c 0.8 --random-goals 10 --runs 3 --psf-repeats 10 \
@@ -80,6 +108,25 @@ case "$exp" in
             $BENCH "${common[@]}" --c 0.8 --set kappa=1e6
         done
         ;;
+    kappa)
+        # the CBF condition alone (c = 1) and with the cost term (c = 0.8) for several braking
+        # distances L_CBF = nominal_velocity / kappa, on the goals of the ablation; plain RRT* is
+        # repeated in every batch because the share of its edges the condition would reject
+        # depends on kappa
+        fresh "$OUT_DIR/kappa.csv"
+        for set in open near; do
+            if [ "$set" = open ]; then
+                goal_args=()
+            else
+                goal_args=(--goal-clearance 0.25,0.40)
+            fi
+            for k in ${KAPPAS:-0.5 1 2 5 10}; do
+                $BENCH "$@" --set psf_source=constant --set inflation=true --set inflation_robot_size=0.22 \
+                    "${goal_args[@]}" --random-goals "$GOALS" --runs "$RUNS" --set kappa=$k \
+                    --c 0.8,1.0 --baseline --out "$OUT_DIR/kappa.csv" --tag "$set"
+            done
+        done
+        ;;
     psf)
         # PSF fields of both sources on the bundled map and on the map with U-shaped obstacles,
         # nothing is planned
@@ -92,7 +139,7 @@ case "$exp" in
         done
         ;;
     *)
-        echo "usage: $0 h1h2|h3|h4|ablation|psf [extra cbf_benchmark options]" >&2
+        echo "usage: $0 h1h2|h3|h3reach|h4|psftime|ablation|kappa|psf [extra cbf_benchmark options]" >&2
         exit 1
         ;;
 esac

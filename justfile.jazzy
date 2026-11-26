@@ -140,6 +140,14 @@ cbf-real-exp-h4 map="maps/map.yaml" *args: cbf-real-build _run-as-user
         source /opt/ros/\$ROS_DISTRO/setup.bash && source /workspace/install/setup.bash && \
         bash src/cbf_rrt_planner/tools/run_experiment.sh h4 --map {{map}} {{args}}"
 
+# [robot] PSF generation time on the onboard computer, 10 repeats per source (psf_times.csv, tag robot)
+cbf-real-exp-psftime map="maps/map.yaml" *args: cbf-real-build _run-as-user
+    #!/bin/bash
+    set -e
+    {{compose}} run --rm --no-deps -e TAG=robot -e MAPS={{map}} cbf-planner bash -c "\
+        source /opt/ros/\$ROS_DISTRO/setup.bash && source /workspace/install/setup.bash && \
+        bash src/cbf_rrt_planner/tools/run_experiment.sh psftime {{args}}"
+
 # [robot] record plan + driven trajectory (TF map -> base_link) of every path sent to the controller (Ctrl+C to stop)
 cbf-real-record label *args: _run-as-user
     #!/bin/bash

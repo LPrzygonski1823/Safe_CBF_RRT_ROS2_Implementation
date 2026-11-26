@@ -51,6 +51,7 @@ const char * kUsage =
   "  --goal-clearance MIN,MAX  keep only drawn goals whose distance to the nearest obstacle of\n"
   "                      the map without inflation is in [MIN, MAX] [m]\n"
   "  --psf-repeats N     generate the PSF N times and record the median time (default 1)\n"
+  "  --psf-log FILE      append the time of every PSF repeat to FILE (CSV)\n"
   "  --export-psf DIR    write h.csv, u_x.csv, u_y.csv and centroids.csv of the PSF to DIR;\n"
   "                      with --random-goals 0 nothing is planned\n"
   "  --runs N            planner seeds per goal and configuration (default 10)\n"
@@ -76,6 +77,7 @@ struct Options
   double goal_clearance_min = -1.0;  // < 0: no clearance filter
   double goal_clearance_max = -1.0;
   int psf_repeats = 1;
+  std::string psf_log_path;
   std::string export_psf_dir;
   int runs = 10;
   long seed = 1;
@@ -130,6 +132,7 @@ Options parseArgs(int argc, char ** argv)
       o.goal_clearance_max = band[1];
     }
     else if (a == "--psf-repeats") {o.psf_repeats = std::stoi(next());}
+    else if (a == "--psf-log") {o.psf_log_path = next();}
     else if (a == "--export-psf") {o.export_psf_dir = next();}
     else if (a == "--runs") {o.runs = std::stoi(next());}
     else if (a == "--seed") {o.seed = std::stol(next());}
@@ -364,6 +367,20 @@ int run(const Options & opt)
     psf_times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_psf).count());
   }
   const double psf_time = median(psf_times);
+  if (!opt.psf_log_path.empty()) {
+    size_t free_cells = 0;
+    for (int8_t v : planning_map.data) {free_cells += isFreeValue(v, threshold) ? 1 : 0;}
+    std::ofstream log = openCsvForAppend(
+      opt.psf_log_path,
+      "batch,tag,map,width,height,resolution,free_cells,inflation_radius,psf_source,repeat,psf_time_s");
+    const std::string stamp = timestamp();
+    const std::string map_stem = std::filesystem::path(opt.map_path).stem().string();
+    for (size_t k = 0; k < psf_times.size(); ++k) {
+      log << stamp << "," << opt.tag << "," << map_stem << "," << planning_map.width << ","
+          << planning_map.height << "," << planning_map.resolution << "," << free_cells << ","
+          << inflation_radius << "," << source_name << "," << k << "," << psf_times[k] << "\n";
+    }
+  }
   std::cout << "PSF '" << source_name << "' ready in " << psf_time << " s";
   if (opt.psf_repeats > 1) {std::cout << " (median of " << opt.psf_repeats << " runs)";}
   std::cout << " (" << psf.obstacleCount() << " obstacles";

@@ -30,3 +30,5 @@ venv/
 *.swo
 
 thesis/
+src/cbf_rrt_planner/benchmark/experiments
+guides/thesis_chapter5_draft.tex

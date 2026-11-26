@@ -107,15 +107,15 @@ cbf-benchmark-plot results="src/cbf_rrt_planner/benchmark/results.csv" *args:
     python3 src/cbf_rrt_planner/tools/plot_benchmark.py {{results}} {{args}}
 
 # GOALS / RUNS from the environment override the defaults (20 / 10)
-# run one experiment of README_EXPERIMENTS.md offline (h1h2, h3, h4, ablation, psf), e.g. `just cbf-exp h3`
+# run one experiment of README_EXPERIMENTS.md offline (h1h2, h3, h3reach, h4, psftime, ablation, kappa, psf), e.g. `just cbf-exp h3`
 cbf-exp name *args: cbf-build _run-as-user
     #!/bin/bash
     set -e
-    {{compose_cbf}} run --rm --no-deps -e GOALS -e RUNS -e TAG -e PSF cbf-planner bash -c "\
+    {{compose_cbf}} run --rm --no-deps -e GOALS -e RUNS -e TAG -e PSF -e KAPPAS -e MAPS cbf-planner bash -c "\
         source /opt/ros/humble/setup.bash && source /workspace/install/setup.bash && \
         bash src/cbf_rrt_planner/tools/run_experiment.sh {{name}} {{args}}"
 
-# verdict, table and figure of one experiment (h1, h2, h3, h4, ablation, psf), on the host (numpy, matplotlib)
+# verdict, tables and figures (setup, psf, psftime, h1, h2, ablation, kappa, h3, h4, or all), on the host (numpy, matplotlib, scipy)
 cbf-exp-analyze name *args:
     python3 src/cbf_rrt_planner/tools/analyze_experiments.py {{name}} {{args}}
 

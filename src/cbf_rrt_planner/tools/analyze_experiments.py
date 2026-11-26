@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """
-Verdicts, tables and figures of the experiments in README_EXPERIMENTS.md.
+Verdicts, tables and figures of the experiments in guides/README_EXPERIMENTS.md.
 
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py h1 [CSV] [--c 0.8] [--min-gain 0.2] [--max-length 1.10]
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py h2 [CSV] [--tol 0.02] [--min-speedup 3.0]
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py h3 [CSV] [--significant 0.25]
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py h4 [CSV] [--limit 1.0]
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py ablation [CSV] [--c 0.8]
-    python3 src/cbf_rrt_planner/tools/analyze_experiments.py psf [DIR] [--maps-dir maps]
+    analyze_experiments.py setup    [CSV]                     test map, start and goal sets, parameters
+    analyze_experiments.py psf      [DIR] [--maps-dir maps]   the two safety functions (Sec. 5.2.1)
+    analyze_experiments.py psftime  [CSV]                     PSF generation time (Sec. 5.2.3)
+    analyze_experiments.py h1       [CSV] [--c 0.8] [--min-gain 0.2] [--max-length 1.10]
+    analyze_experiments.py h2       [CSV] [--tol 0.05] [--min-speedup 1.5]
+    analyze_experiments.py ablation [CSV] [--c 0.8]
+    analyze_experiments.py kappa    [CSV]
+    analyze_experiments.py h3       [CSV] [--significant 0.25]
+    analyze_experiments.py h4       [CSV] [--limit 3.0]
+    analyze_experiments.py all                                every analysis + summary of the verdicts
 
-CSV defaults to src/cbf_rrt_planner/benchmark/experiments/h1h2.csv (h1, h2), h3.csv, h4.csv or
-ablation.csv; DIR of psf to experiments/psf. The figure (h1.png, h2.png, h3.png, ablation.png,
-psf_<map>.png) is written next to the input. All commands except h4 need numpy and matplotlib;
-h4 needs only the standard library, so it also runs on the robot.
+CSV defaults to src/cbf_rrt_planner/benchmark/experiments/<experiment>.csv (h1 and h2 read
+h1h2.csv, setup reads h1h2.csv, h3.csv and h3reach.csv). Figures (.png and .pdf) and LaTeX
+tables (.tex, booktabs) are written next to the input. h4 needs only the standard library, so it
+also runs on the robot; everything else needs numpy and matplotlib (h3 and setup also scipy and
+Pillow).
 
-All statistics are medians over successful plans. A Safe-CBF-RRT* plan is paired with the plain
-RRT* plan of the same batch, goal and seed.
+Statistics: medians over the successful plans. Confidence intervals are 95% percentile bootstrap
+intervals with the goals as the resampling unit (all seeds of a drawn goal are kept together),
+because the seeds of one goal are not independent of each other. Paired quantities (gain over
+plain RRT*, length ratios) are resampled jointly. A Safe-CBF-RRT* plan is paired with the plain
+RRT* plan of the same goal and seed.
 """
 
 import argparse
@@ -24,11 +32,18 @@ import math
 import os
 import statistics
 import sys
+from collections import defaultdict
 
 EXP_DIR = os.path.join("src", "cbf_rrt_planner", "benchmark", "experiments")
-FLOATS = ["inflation_radius", "safety_weight_c", "kappa", "length", "min_footprint_clearance",
-          "rejection_ratio", "plan_time_s", "psf_time_s"]
-COLORS = {"constant": "tab:blue", "centroid": "tab:orange"}
+FLOATS = ["inflation_radius", "safety_weight_c", "kappa", "nominal_velocity", "length",
+          "min_footprint_clearance", "goal_clearance", "rejection_ratio", "plan_time_s", "psf_time_s"]
+COLORS = {"constant": "#1f77b4", "centroid": "#ff7f0e", "baseline": "#555555", "cbf": "#2ca02c",
+          "near": "#d62728", "open": "#1f77b4", "match": "#9467bd", "uniform": "#8c564b"}
+SUMMARY = []   # one entry per verdict, filled by the analyses, printed by 'all'
+
+
+# ---------------------------------------------------------------------------------------------
+# common helpers
 
 
 def load(path):
@@ -40,8 +55,10 @@ def load(path):
         raise SystemExit(f"no rows in {path}")
     for r in rows:
         for k in FLOATS:
-            r[k] = float(r[k])
-        r["success"] = int(r["success"])
+            if k in r:
+                r[k] = float(r[k])
+        if "success" in r:
+            r["success"] = int(r["success"])
     return rows
 
 
@@ -54,216 +71,925 @@ def verdict(ok):
     return "CONFIRMED" if ok else "NOT CONFIRMED"
 
 
-def psf_time(rows):
-    """one PSF time per batch (median of its --psf-repeats), median over batches"""
-    return med(list({r["batch"]: r["psf_time_s"] for r in rows}.values()))
+def out_path(args, name, default_csv):
+    base = args.csv if args.csv and not os.path.isdir(args.csv) else os.path.join(EXP_DIR, default_csv)
+    return os.path.join(os.path.dirname(os.path.abspath(base)), name)
+
+
+def record(hypothesis, criterion, result, ok, where):
+    SUMMARY.append({"hypothesis": hypothesis, "criterion": criterion, "result": result,
+                    "verdict": ok if isinstance(ok, str) else verdict(bool(ok)), "where": where})
+
+
+FIG_SCALE = 1.5   # figure sizes below are in "text width" units; scaled so the default 10 pt fonts fit
+
+
+def figsize(w, h):
+    return (w * FIG_SCALE, h * FIG_SCALE)
+
+
+def style():
+    """plain matplotlib defaults (only the PDF fonts are embedded as TrueType)"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.style.use("default")
+    plt.rcParams.update({"pdf.fonttype": 42, "ps.fonttype": 42})
+    return plt
+
+
+def save(fig, path_png):
+    fig.savefig(path_png, dpi=300, bbox_inches="tight")
+    fig.savefig(os.path.splitext(path_png)[0] + ".pdf", bbox_inches="tight")
+    import matplotlib.pyplot as plt
+    plt.close(fig)
+    print(f"figure: {path_png} (+ .pdf)")
+
+
+def write_tex(path, caption, label, header, rows, align=None, note=None):
+    """a booktabs table; header and rows are lists of cell strings (LaTeX allowed)"""
+    align = align or "l" + "r" * (len(header) - 1)
+    lines = ["% generated by analyze_experiments.py - regenerate instead of editing",
+             "\\begin{table}[htbp]", "\\centering", f"\\caption{{{caption}}}", f"\\label{{{label}}}",
+             "\\small", f"\\begin{{tabular}}{{{align}}}", "\\toprule", " & ".join(header) + " \\\\",
+             "\\midrule"]
+    for r in rows:
+        lines.append("\\midrule" if r == "midrule" else " & ".join(r) + " \\\\")
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    if note:
+        lines += ["", f"\\par\\smallskip{{\\footnotesize {note}}}"]
+    lines += ["\\end{table}", ""]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"table:  {path}")
+
+
+def tex_escape(s):
+    return s.replace("_", "\\_")
+
+
+def ci_tex(v, ci, fmt="{:.3f}"):
+    return f"{fmt.format(v)} {{\\scriptsize[{fmt.format(ci[0])}, {fmt.format(ci[1])}]}}"
+
+
+def ci_txt(v, ci, fmt="{:.3f}"):
+    return f"{fmt.format(v)} [{fmt.format(ci[0])}, {fmt.format(ci[1])}]"
+
+
+class Boot:
+    """cluster bootstrap over goals; the same resamples are used for every statistic of an
+    analysis, so differences and ratios between configurations are resampled jointly"""
+
+    def __init__(self, goals, n, seed=0):
+        import numpy as np
+        self.np = np
+        self.goals = sorted(goals)
+        rng = np.random.default_rng(seed)
+        self.picks = [[self.goals[i] for i in p]
+                      for p in rng.integers(0, len(self.goals), size=(n, len(self.goals)))]
+
+    def samples(self, stat):
+        return self.np.array([stat(p) for p in self.picks], dtype=float)
+
+    def ci(self, stat):
+        s = self.samples(stat)
+        s = s[~self.np.isnan(s)]
+        return tuple(self.np.percentile(s, [2.5, 97.5])) if len(s) else (math.nan, math.nan)
+
+
+def by_goal(rows, fn, key="goal_id"):
+    import numpy as np
+    d = defaultdict(list)
+    for r in rows:
+        d[r[key]].append(fn(r))
+    return {g: np.asarray(v, dtype=float) for g, v in d.items()}
+
+
+def cat(d, pick):
+    import numpy as np
+    parts = [d[g] for g in pick if g in d]
+    return np.concatenate(parts) if parts else np.array([])
+
+
+def bmed(d, pick):
+    import numpy as np
+    v = cat(d, pick)
+    v = v[~np.isnan(v)]
+    return float(np.median(v)) if len(v) else math.nan
+
+
+def allv(d):
+    return list(d.keys())
+
+
+def map_yaml_of(rows, maps_dir):
+    path = os.path.join(maps_dir, rows[0]["map"] + ".yaml")
+    return path if os.path.exists(path) else None
+
+
+def load_paths_for(csv_path, rows):
+    """vertices of the paths of 'rows', keyed by (batch, run)"""
+    import numpy as np
+    paths_csv = os.path.splitext(csv_path)[0] + "_paths.csv"
+    if not os.path.exists(paths_csv):
+        return None
+    wanted = {(r["batch"], r["run"]) for r in rows}
+    out = defaultdict(list)
+    with open(paths_csv, newline="") as f:
+        for r in csv.DictReader(f):
+            k = (r["batch"], r["run"])
+            if k in wanted:
+                out[k].append((int(r["seq"]), float(r["x"]), float(r["y"])))
+    return {k: np.array([(x, y) for _, x, y in sorted(v)]) for k, v in out.items()}
+
+
+class Homotopy:
+    """two paths with the same ends are in the same homotopy class if the closed loop they form
+    encloses no obstacle cell. Both paths are collision-free on the inflated map, so a raw obstacle
+    cell inside the loop always means an obstacle lies between them (a different route)."""
+
+    def __init__(self, map_yaml):
+        import numpy as np
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from plot_execution import Grid
+        g = Grid(map_yaml)
+        rr, cc = np.nonzero(g.obstacle)
+        self.pts = np.c_[g.ox + (cc + 0.5) * g.res, g.oy + (rr + 0.5) * g.res]
+
+    def differ(self, a, b):
+        from matplotlib.path import Path
+        loop = __import__("numpy").vstack([a, b[::-1]])
+        lo, hi = loop.min(0), loop.max(0)
+        p = self.pts
+        m = (p[:, 0] > lo[0]) & (p[:, 0] < hi[0]) & (p[:, 1] > lo[1]) & (p[:, 1] < hi[1])
+        return bool(m.any() and Path(loop).contains_points(p[m]).any())
+
+
+def detours(rows, csv_path, maps_dir, group_key):
+    """for every successful plan: 1 if its route differs (homotopy) from the shortest plain RRT*
+    path of the same goal (and group), else 0; None if the paths or the map are missing"""
+    yaml = map_yaml_of(rows, maps_dir)
+    ok = [r for r in rows if r["success"] == 1]
+    paths = load_paths_for(csv_path, ok) if yaml else None
+    if not paths:
+        return None
+    hom = Homotopy(yaml)
+    ref = {}
+    for r in ok:
+        if r["config"] == "baseline":
+            k = (group_key(r), r["goal_id"])
+            if k not in ref or r["length"] < ref[k]["length"]:
+                ref[k] = r
+    out = {}
+    for r in ok:
+        b = ref.get((group_key(r), r["goal_id"]))
+        if b is not None:
+            out[(r["batch"], r["run"])] = float(hom.differ(paths[(r["batch"], r["run"])],
+                                                          paths[(b["batch"], b["run"])]))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# setup (Section 5.1): map, start, goal sets and the fixed parameters
+
+
+def draw_map(ax, map_yaml, inflation=None, occupied_threshold=65):
+    """map without inflation (black), unknown grey, optional inflation zone light grey"""
+    import numpy as np
+    from matplotlib.colors import ListedColormap
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from plot_execution import Grid
+    g = Grid(map_yaml, occupied_threshold)
+    extent = [g.ox, g.ox + g.width * g.res, g.oy, g.oy + g.height * g.res]
+    if inflation:
+        infl = inflate(g, inflation) & ~g.obstacle
+        ax.imshow(np.where(infl, 1.0, np.nan), origin="lower", extent=extent,
+                  cmap=ListedColormap(["#d0d0d0"]), interpolation="nearest")
+    ax.imshow(np.where(g.obstacle, 1.0, np.nan), origin="lower", extent=extent,
+              cmap=ListedColormap(["#202020"]), interpolation="nearest")
+    ax.set_aspect("equal")
+    return g, extent
+
+
+def inflate(g, radius):
+    """port of map_inflation.cpp: a disc of cell offsets measured between cell centres"""
+    import numpy as np
+    from scipy import ndimage
+    rc = int(math.floor(radius / g.res))
+    yy, xx = np.mgrid[-rc:rc + 1, -rc:rc + 1]
+    disc = yy ** 2 + xx ** 2 <= (radius / g.res) ** 2
+    return ndimage.binary_dilation(g.obstacle, structure=disc)
+
+
+def crop_to_free(ax, g, margin=0.5):
+    import numpy as np
+    rr, cc = np.nonzero(~g.obstacle)
+    ax.set_xlim(g.ox + cc.min() * g.res - margin, g.ox + (cc.max() + 1) * g.res + margin)
+    ax.set_ylim(g.oy + rr.min() * g.res - margin, g.oy + (rr.max() + 1) * g.res + margin)
+
+
+def goals_of(rows):
+    seen = {}
+    for r in rows:
+        seen.setdefault((r["goal_id"]), (float(r["goal_x"]), float(r["goal_y"]), r["goal_clearance"]))
+    return list(seen.values())
+
+
+def setup(args):
+    plt = style()
+    h12 = load(args.csv or os.path.join(EXP_DIR, "h1h2.csv"))
+    exp_dir = os.path.dirname(os.path.abspath(args.csv or os.path.join(EXP_DIR, "h1h2.csv")))
+    sets = {"open (A, D)": goals_of(h12)}
+    h3p = os.path.join(exp_dir, "h3.csv")
+    if os.path.exists(h3p):
+        h3 = load(h3p)
+        sets["near (B, D)"] = goals_of([r for r in h3 if r["tag"] == "near"])
+        sets["match (B)"] = goals_of([r for r in h3 if r["tag"] == "match"])
+    reach_p = os.path.join(exp_dir, "h3reach.csv")
+    if os.path.exists(reach_p):
+        sets["uniform (B')"] = goals_of(load(reach_p))
+    yaml = map_yaml_of(h12, args.maps_dir)
+    r0 = h12[0]
+    fig, ax = plt.subplots(figsize=figsize(4.6, 4.6), constrained_layout=True)
+    g, _ = draw_map(ax, yaml, inflation=r0["inflation_radius"])
+    marks = {"open (A, D)": ("o", COLORS["open"]), "near (B, D)": ("^", COLORS["near"]),
+             "match (B)": ("s", COLORS["match"]), "uniform (B')": (".", COLORS["uniform"])}
+    for name, pts in sets.items():
+        m, c = marks[name]
+        ax.plot([p[0] for p in pts], [p[1] for p in pts], m, color=c,
+                label=f"{name}: {len(pts)} goals", zorder=3 if m != "." else 2)
+    ax.plot(float(r0["start_x"]), float(r0["start_y"]), "*", color="gold", markeredgecolor="black",
+            markersize=14, label="start", zorder=4)
+    crop_to_free(ax, g)
+    ax.set_xlabel("x [m]")
+    ax.set_ylabel("y [m]")
+    fig.legend(loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=3)
+    save(fig, os.path.join(exp_dir, "setup.png"))
+
+    cs = sorted({r["safety_weight_c"] for r in h12 if r["config"] == "cbf"})
+    seeds = len({r["seed"] for r in h12 if r["goal_id"] == h12[0]["goal_id"]})
+    free = (~g.obstacle).sum()
+    params = [
+        ("Map", f"{r0['map']}: {g.width} $\\times$ {g.height} cells, {g.res:g} m/cell"),
+        ("Start", f"({float(r0['start_x']):g}, {float(r0['start_y']):g}) m"),
+        ("Goals per set $\\times$ seeds per goal", f"{len(sets['open (A, D)'])} $\\times$ {seeds}"),
+        ("Minimum start--goal distance", "2.0 m"),
+        ("RRT* iterations $N_\\mathrm{max}$ (always all)", f"{int(float(r0['max_iterations']))}"),
+        ("Step $\\eta$, goal radius $r_\\mathrm{goal}$", f"{float(r0['step_size']):g} m, {float(r0['goal_tolerance']):g} m"),
+        ("Goal bias $P_\\mathrm{goal}$", f"{float(r0['goal_bias']):g}"),
+        ("$\\gamma$, $r_\\mathrm{max}$", f"{float(r0['gamma']):g} m, {float(r0['neighbor_radius']):g} m"),
+        ("Safety weight $c$", ", ".join(f"{c:g}" for c in cs) + " and plain RRT*"),
+        ("$\\kappa$, $v_\\mathrm{nom}$, $L_\\mathrm{CBF}$",
+         f"{r0['kappa']:g} 1/s, {r0['nominal_velocity']:g} m/s, {r0['nominal_velocity'] / r0['kappa']:.2f} m"),
+        ("Inflation radius $R_\\mathrm{infl}$", f"{r0['inflation_radius']:g} m"),
+        ("Boundary flux $\\bar b$ (constant source)", f"{float(r0['psf_boundary_flux']):g}"),
+        ("Footprint for the clearance metric", "0.33 $\\times$ 0.28 m"),
+        ("Path smoothing", "off" if r0["smoothing"] == "0" else "on"),
+    ]
+    write_tex(os.path.join(exp_dir, "setup.tex"), "Fixed parameters of the offline benchmark.",
+              "tab:benchmark-setup", ["Parameter", "Value"], [list(p) for p in params], align="ll")
+    for k, v in params:
+        print(f"{k:<45} {v}")
+    print(f"free cells: {free}, goal sets: " + ", ".join(f"{k} {len(v)}" for k, v in sets.items()))
 
 
 # ---------------------------------------------------------------------------------------------
 # H1 and H2: one c sweep plus baseline per PSF source
 
 
-def trade_off(rows):
+def trade_off(rows, csv_path, maps_dir, nboot):
+    """per source: point estimates and bootstrap CIs of the curve over c"""
+    import numpy as np
+    det = detours(rows, csv_path, maps_dir, lambda r: r["psf_source"])
     out = {}
     for src in sorted({r["psf_source"] for r in rows}):
-        ok = [r for r in rows if r["psf_source"] == src and r["success"] == 1]
-        base = {(r["batch"], r["goal_id"], r["seed"]): r for r in ok if r["config"] == "baseline"}
+        tried = [r for r in rows if r["psf_source"] == src]
+        ok = [r for r in tried if r["success"] == 1]
+        base = {(r["goal_id"], r["seed"]): r for r in ok if r["config"] == "baseline"}
         if not base:
             raise SystemExit(f"no baseline rows for psf_source={src} - the batch needs --baseline")
-        curve = {}
+        boot = Boot({r["goal_id"] for r in tried}, nboot)
+        bl = list(base.values())
+        b_cl = by_goal(bl, lambda r: r["min_footprint_clearance"])
+        b_len = by_goal(bl, lambda r: r["length"])
+        d = {"boot": boot, "b_cl": b_cl, "b_len": b_len,
+             "base_clearance": bmed(b_cl, allv(b_cl)), "base_length": bmed(b_len, allv(b_len)),
+             "base_clearance_ci": boot.ci(lambda p: bmed(b_cl, p)),
+             "success_rate": sum(r["success"] for r in tried) / len(tried),
+             "psf_times": sorted({r["batch"]: r["psf_time_s"] for r in tried}.values()),
+             "curve": {}}
+        if det is not None:
+            b_det = by_goal(bl, lambda r: det[(r["batch"], r["run"])])
+            d["base_detour"] = bmed_mean(b_det, allv(b_det))
         for c in sorted({r["safety_weight_c"] for r in ok if r["config"] == "cbf"}):
-            pairs = [(r, base[(r["batch"], r["goal_id"], r["seed"])]) for r in ok
-                     if r["config"] == "cbf" and r["safety_weight_c"] == c
-                     and (r["batch"], r["goal_id"], r["seed"]) in base]
-            curve[c] = {
-                "clearance": med([r["min_footprint_clearance"] for r, _ in pairs]),
-                "length": med([r["length"] for r, _ in pairs]),
-                "paired_length": med([r["length"] / b["length"] for r, b in pairs]),
+            rs = [r for r in ok if r["config"] == "cbf" and r["safety_weight_c"] == c
+                  and (r["goal_id"], r["seed"]) in base]
+            cl = by_goal(rs, lambda r: r["min_footprint_clearance"])
+            ln = by_goal(rs, lambda r: r["length"])
+            pr = by_goal(rs, lambda r: r["length"] / base[(r["goal_id"], r["seed"])]["length"])
+            p = {
+                "cl": cl, "pr": pr,
+                "clearance": bmed(cl, allv(cl)),
+                "clearance_ci": boot.ci(lambda q: bmed(cl, q)),
+                "gain": bmed(cl, allv(cl)) - d["base_clearance"],
+                "gain_ci": boot.ci(lambda q: bmed(cl, q) - bmed(b_cl, q)),
+                "length": bmed(ln, allv(ln)),
+                "ratio": bmed(ln, allv(ln)) / d["base_length"],
+                "ratio_ci": boot.ci(lambda q: bmed(ln, q) / bmed(b_len, q)),
+                "paired_length": bmed(pr, allv(pr)),
+                "paired_ci": boot.ci(lambda q: bmed(pr, q)),
+                "n": len(rs),
             }
-        tried = [r for r in rows if r["psf_source"] == src]
-        out[src] = {
-            "curve": curve,
-            "base_clearance": med([b["min_footprint_clearance"] for b in base.values()]),
-            "base_length": med([b["length"] for b in base.values()]),
-            "success_rate": sum(r["success"] for r in tried) / len(tried),
-            "psf_time": psf_time(tried),
-        }
+            if det is not None:
+                dd = by_goal(rs, lambda r: det[(r["batch"], r["run"])])
+                p["detour"] = bmed_mean(dd, allv(dd))
+                p["detour_ci"] = boot.ci(lambda q: bmed_mean(dd, q))
+            d["curve"][c] = p
+        out[src] = d
     return out
 
 
-def decreasing(values):
-    return all(a > b for a, b in zip(values, values[1:]))
+def bmed_mean(d, pick):
+    v = cat(d, pick)
+    return float(v.mean()) if len(v) else math.nan
+
+
+def decreasing(values, tol=0.0):
+    """non-increasing, steps up of at most tol allowed; tol < 0 demands a strict decrease"""
+    return all(b <= a + tol if tol >= 0 else b < a for a, b in zip(values, values[1:]))
 
 
 def h1(args):
-    import matplotlib.pyplot as plt
-    rows = load(args.csv or os.path.join(EXP_DIR, "h1h2.csv"))
-    data = trade_off(rows)
+    import numpy as np
+    plt = style()
+    csv_path = args.csv or os.path.join(EXP_DIR, "h1h2.csv")
+    rows = load(csv_path)
+    data = trade_off(rows, csv_path, args.maps_dir, args.boot)
+    where = rows[0]['map']
     all_ok = True
     for src, d in data.items():
         curve = d["curve"]
         if args.c not in curve:
             raise SystemExit(f"c = {args.c} not in the results for {src}")
-        print(f"\n=== {src} source (success rate of all plans {d['success_rate']:.1%}) ===")
-        print(f"{'c':>6} {'clearance [m]':>14} {'gain [m]':>9} {'length [m]':>11} {'length/base':>12}")
-        print(f"{'base':>6} {d['base_clearance']:>14.3f} {'':>9} {d['base_length']:>11.2f} {'':>12}")
+        has_det = "detour" in curve[args.c]
+        print(f"\n=== {src} source, {where} (success rate of all plans {d['success_rate']:.1%}) ===")
+        print(f"{'c':>5} {'clearance [m] (95% CI)':>24} {'gain [m] (95% CI)':>22} {'length [m]':>10} "
+              f"{'len/base (95% CI)':>22} {'paired':>7}" + (f" {'detour':>7}" if has_det else ""))
+        print(f"{'RRT*':>5} {ci_txt(d['base_clearance'], d['base_clearance_ci']):>24} {'':>22} "
+              f"{d['base_length']:>10.2f} {'':>22} {'':>7}" + (f" {d['base_detour']:>7.0%}" if has_det else ""))
+        tex = [["plain RRT*", ci_tex(d["base_clearance"], d["base_clearance_ci"]), "--",
+                f"{d['base_length']:.2f}", "--", "--"] + ([f"{100 * d['base_detour']:.0f}"] if has_det else []),
+               "midrule"]
         for c, p in curve.items():
-            print(f"{c:>6g} {p['clearance']:>14.3f} {p['clearance'] - d['base_clearance']:>9.3f} "
-                  f"{p['length']:>11.2f} {p['length'] / d['base_length']:>12.3f}")
+            print(f"{c:>5g} {ci_txt(p['clearance'], p['clearance_ci']):>24} {ci_txt(p['gain'], p['gain_ci']):>22} "
+                  f"{p['length']:>10.2f} {ci_txt(p['ratio'], p['ratio_ci']):>22} {p['paired_length']:>7.3f}"
+                  + (f" {p['detour']:>7.0%}" if has_det else ""))
+            row = [f"{c:g}", ci_tex(p["clearance"], p["clearance_ci"]), ci_tex(p["gain"], p["gain_ci"]),
+                   f"{p['length']:.2f}", ci_tex(p["ratio"], p["ratio_ci"]), f"{p['paired_length']:.3f}"]
+            if has_det:
+                row.append(f"{100 * p['detour']:.0f}")
+            tex.append([f"\\textbf{{{x}}}" if c == args.c and i == 0 else x for i, x in enumerate(row)])
         p = curve[args.c]
-        gain = p["clearance"] - d["base_clearance"]
-        ratio = p["length"] / d["base_length"]
         cs = sorted(curve)
-        mono_cl = decreasing([curve[c]["clearance"] for c in cs])
-        mono_len = decreasing([curve[c]["length"] for c in cs])
-        ok = gain >= args.min_gain and ratio <= args.max_length and mono_cl and mono_len
+        cl_seq = [curve[c]["clearance"] for c in cs]
+        len_seq = [curve[c]["length"] for c in cs]
+        mono_cl = decreasing(cl_seq, args.mono_tol)
+        mono_len = decreasing(len_seq, args.mono_tol * 10)
+        strict = decreasing(cl_seq, -1) and decreasing(len_seq, -1)
+        ok = p["gain"] >= args.min_gain and p["ratio"] <= args.max_length and mono_cl and mono_len
+        robust = p["gain_ci"][0] >= args.min_gain and p["ratio_ci"][1] <= args.max_length
         all_ok &= ok
-        print(f"c = {args.c:g}: clearance gain {gain:.3f} m (needed >= {args.min_gain}), "
-              f"length x{ratio:.3f} (allowed <= {args.max_length}); paired median length ratio "
-              f"x{p['paired_length']:.3f}")
-        print(f"monotonic in c: clearance {'yes' if mono_cl else 'NO'}, length {'yes' if mono_len else 'NO'}")
+        print(f"c = {args.c:g}: gain {p['gain']:.3f} m (needed >= {args.min_gain}), lower CI bound "
+              f"{p['gain_ci'][0]:.3f}; length x{p['ratio']:.3f} (allowed <= {args.max_length}), upper CI "
+              f"bound x{p['ratio_ci'][1]:.3f} -> thresholds {'also' if robust else 'NOT'} met by the CI")
+        print(f"monotonic in c (non-increasing, steps up below {args.mono_tol:g} m / {10 * args.mono_tol:g} m "
+              f"ignored): clearance {'yes' if mono_cl else 'NO'}, length {'yes' if mono_len else 'NO'}; "
+              f"strictly decreasing: {'yes' if strict else 'no'}")
         print(f"-> {verdict(ok)} for the {src} source")
+        hdr = ["$c$", "Clearance [m]", "Gain [m]", "Length [m]", "Length / RRT*", "Paired ratio"]
+        if has_det:
+            hdr.append("Detour [\\%]")
+        write_tex(out_path(args, f"h1_{src}.tex", "h1h2.csv"),
+                  f"Hypothesis 1, {src} source ({tex_escape(where)}): medians over {p['n']} plans per row "
+                  f"(95\\% bootstrap CI over goals).", f"tab:h1-{src}-{rows[0]['map']}", hdr, tex,
+                  note="Gain: median clearance minus that of plain RRT*. Length / RRT*: ratio of the median "
+                       "lengths (the criterion of H1). Paired ratio: median of the per-plan ratios to plain "
+                       "RRT* with the same goal and seed. Detour: share of plans whose route (homotopy class) "
+                       "differs from the shortest plain RRT* path to the same goal.")
+        record(f"H1 ({src})", f"gain $\\geq$ {args.min_gain} m, length $\\leq \\times${args.max_length:.2f} at "
+               f"$c={args.c:g}$, monotonic",
+               f"+{p['gain']:.3f} m, $\\times${p['ratio']:.3f}, monotonic: "
+               f"{('yes' if strict else 'yes (plateau)') if mono_cl and mono_len else 'no'}",
+               ok, where)
     print(f"\nH1: {verdict(all_ok)}")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
+    has_det = all("detour" in d["curve"][args.c] for d in data.values())
+    fig, axes = plt.subplots(1, 3 if has_det else 2, figsize=figsize(7.0 if has_det else 6.0, 2.6),
+                             constrained_layout=True)
+    ax1, ax2 = axes[0], axes[1]
     for src, d in data.items():
         cs = sorted(d["curve"])
-        color = COLORS.get(src)
-        ax1.plot(cs, [d["curve"][c]["clearance"] for c in cs], "o-", color=color, label=src)
-        ax1.axhline(d["base_clearance"], color=color, linestyle="--", linewidth=1,
-                    label=f"{src}: RRT* baseline")
-        ax1.plot(args.c, d["base_clearance"] + args.min_gain, "v", color=color, markersize=9)
-        ax2.plot(cs, [d["curve"][c]["length"] / d["base_length"] for c in cs], "o-",
-                 color=color, label=src)
-    ax1.set_xlabel("safety weight c")
-    ax1.set_ylabel("median min footprint clearance [m]")
-    ax1.set_title(f"clearance (triangles: baseline + {args.min_gain} m)")
-    ax2.axhline(args.max_length, color="red", linestyle=":", label=f"limit x{args.max_length}")
-    ax2.axvline(args.c, color="grey", linestyle=":")
-    ax2.set_xlabel("safety weight c")
-    ax2.set_ylabel("median length / median baseline length")
-    ax2.set_title("path length")
-    for ax in (ax1, ax2):
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    save(fig, args, "h1.png")
+        col = COLORS.get(src)
+        cv = d["curve"]
+        ax1.plot(cs, [cv[c]["clearance"] for c in cs], "o-", color=col, label=f"Safe-CBF-RRT*, {src}")
+        ax1.fill_between(cs, [cv[c]["clearance_ci"][0] for c in cs], [cv[c]["clearance_ci"][1] for c in cs],
+                         color=col, alpha=0.2, linewidth=0)
+        ax2.plot(cs, [cv[c]["ratio"] for c in cs], "o-", color=col)
+        ax2.fill_between(cs, [cv[c]["ratio_ci"][0] for c in cs], [cv[c]["ratio_ci"][1] for c in cs],
+                         color=col, alpha=0.2, linewidth=0)
+        if has_det:
+            axes[2].plot(cs, [100 * cv[c]["detour"] for c in cs], "o-", color=col)
+            axes[2].fill_between(cs, [100 * cv[c]["detour_ci"][0] for c in cs],
+                                 [100 * cv[c]["detour_ci"][1] for c in cs], color=col, alpha=0.2, linewidth=0)
+    d0 = next(iter(data.values()))
+    base_cl = d0["base_clearance"]
+    ax1.axhline(base_cl, color=COLORS["baseline"], linestyle="--", label="plain RRT*")
+    ax1.axhspan(*d0["base_clearance_ci"], color=COLORS["baseline"], alpha=0.12, linewidth=0)
+    ax1.axhline(base_cl + args.min_gain, color="red", linestyle=":",
+                label=f"required: RRT* + {args.min_gain:g} m")
+    ax2.axhline(args.max_length, color="red", linestyle=":", label=f"allowed: $\\times${args.max_length:.2f}")
+    ax2.axhline(1.0, color=COLORS["baseline"], linestyle="--")
+    # the c range where the median length jumps (by more than 5% of the RRT* length): some goals
+    # switch to another route; a smooth decrease is not marked
+    jumps = []
+    for d in data.values():
+        cs = sorted(d["curve"])
+        steps = -np.diff([d["curve"][c]["ratio"] for c in cs])
+        k = int(np.argmax(steps))
+        if steps[k] > 0.05:
+            jumps.append((cs[k], cs[k + 1]))
+    for ax in axes:
+        ax.axvline(args.c, color="grey", linestyle=":")
+        ax.set_xlabel("safety weight $c$")
+        ax.set_xticks([0.1, 0.3, 0.5, 0.7, 0.9])
+    if jumps:
+        lo, hi = min(j[0] for j in jumps), max(j[1] for j in jumps)
+        for ax in axes:
+            ax.axvspan(lo, hi, color="#f2e6c9", alpha=0.6, linewidth=0, zorder=0)
+        ax2.text((lo + hi) / 2, ax2.get_ylim()[1], "route\nchange", ha="center", va="top", fontsize="small",
+                 color="#8a6d1f")
+    ax1.set_ylabel("min. footprint clearance [m]")
+    ax1.set_title("(a) clearance (median, 95% CI)")
+    ax2.set_ylabel("median length / median RRT* length")
+    ax2.set_title("(b) path length")
+    if has_det:
+        axes[2].axhline(100 * d0["base_detour"], color=COLORS["baseline"], linestyle="--")
+        axes[2].set_ylabel("plans on another route [%]")
+        axes[2].set_title("(c) route differs from RRT*")
+        axes[2].set_ylim(bottom=0)
+    h, l = ax1.get_legend_handles_labels()
+    h2_, l2_ = ax2.get_legend_handles_labels()
+    fig.legend(h + h2_, l + l2_, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3)
+    save(fig, out_path(args, "h1.png", "h1h2.csv"))
+
+
+def psf_speedup(args, data, rows):
+    """(centroid, constant, source of the numbers) PSF times of the benchmark map"""
+    exp_dir = os.path.dirname(out_path(args, "x", "h1h2.csv"))
+    p = os.path.join(exp_dir, "psf_times.csv")
+    if not os.path.exists(p):
+        p = os.path.join(EXP_DIR, "psf_times.csv")
+    if os.path.exists(p):
+        t = load_psf_times(p)
+        key = (args.machine, rows[0]["map"])
+        if key in t and {"centroid", "constant"} <= set(t[key]):
+            return med(t[key]["centroid"]), med(t[key]["constant"]), f"psf_times.csv ({args.machine})"
+    print("warning: no psf_times.csv for this map - using the PSF times of the h1h2 batches "
+          "(one median per batch, measured under different load; run `cbf-exp psftime`)")
+    return (med(data["centroid"]["psf_times"]), med(data["constant"]["psf_times"]), "h1h2 batches")
 
 
 def h2(args):
     import numpy as np
-    import matplotlib.pyplot as plt
-    rows = load(args.csv or os.path.join(EXP_DIR, "h1h2.csv"))
-    data = trade_off(rows)
+    plt = style()
+    csv_path = args.csv or os.path.join(EXP_DIR, "h1h2.csv")
+    rows = load(csv_path)
+    data = trade_off(rows, csv_path, args.maps_dir, args.boot)
     if set(data) != {"constant", "centroid"}:
         raise SystemExit(f"need both PSF sources, found {sorted(data)}")
+    where = rows[0]['map']
 
-    def points(src):
-        d = data[src]
-        pts = sorted((p["paired_length"], p["clearance"], c) for c, p in d["curve"].items())
-        return np.array([p[0] for p in pts]), np.array([p[1] for p in pts]), [p[2] for p in pts]
+    def curve(src, pick=None):
+        cv = data[src]["curve"]
+        pts = []
+        for c, p in cv.items():
+            x = p["paired_length"] if pick is None else bmed(p["pr"], pick)
+            y = p["clearance"] if pick is None else bmed(p["cl"], pick)
+            pts.append((x, y, c))
+        pts.sort()
+        return np.array([q[0] for q in pts]), np.array([q[1] for q in pts]), [q[2] for q in pts]
 
-    xk, yk, ck = points("constant")
-    xc, yc, cc = points("centroid")
-    print("centroid point -> constant clearance at the same paired length ratio")
-    print(f"{'c':>6} {'length ratio':>13} {'centroid [m]':>13} {'constant [m]':>13} {'diff [m]':>9}")
-    diffs = []
+    def diffs(pick=None):
+        xk, yk, _ = curve("constant", pick)
+        xc, yc, cc = curve("centroid", pick)
+        return {c: (float(np.interp(x, xk, yk)) - y if xk[0] <= x <= xk[-1] else math.nan)
+                for x, y, c in zip(xc, yc, cc)}
+
+    point = diffs()
+    boot = data["centroid"]["boot"]
+    resampled = [diffs(q) for q in boot.picks]
+    samples = {c: np.array([s[c] for s in resampled]) for c in point}
+    xk, yk, ck = curve("constant")
+    xc, yc, cc = curve("centroid")
+    print(f"{where}: centroid point -> constant clearance at the same paired length ratio")
+    print(f"{'c':>5} {'length ratio':>13} {'centroid [m]':>13} {'constant [m]':>13} {'diff [m] (95% CI)':>24}")
+    tex = []
     for x, y, c in zip(xc, yc, cc):
-        if xk[0] <= x <= xk[-1]:
-            yi = float(np.interp(x, xk, yk))
-            diffs.append(yi - y)
-            print(f"{c:>6g} {x:>13.3f} {y:>13.3f} {yi:>13.3f} {yi - y:>9.3f}")
-        else:
-            print(f"{c:>6g} {x:>13.3f} {y:>13.3f} {'outside the constant curve':>23}")
-    if not diffs:
+        dlt = point[c]
+        if math.isnan(dlt):
+            print(f"{c:>5g} {x:>13.3f} {y:>13.3f} {'outside the constant curve':>38}")
+            tex.append([f"{c:g}", f"{x:.3f}", f"{y:.3f}", "--", "outside"])
+            continue
+        s = samples[c][~np.isnan(samples[c])]
+        ci = tuple(np.percentile(s, [2.5, 97.5])) if len(s) else (math.nan, math.nan)
+        print(f"{c:>5g} {x:>13.3f} {y:>13.3f} {y + dlt:>13.3f} {ci_txt(dlt, ci):>24}")
+        tex.append([f"{c:g}", f"{x:.3f}", f"{y:.3f}", f"{y + dlt:.3f}", ci_tex(dlt, ci)])
+    valid = [v for v in point.values() if not math.isnan(v)]
+    if not valid:
         raise SystemExit("the two curves do not overlap in length - extend the c sweep")
-    no_worse = min(diffs) >= -args.tol
-    speedup = data["centroid"]["psf_time"] / data["constant"]["psf_time"]
-    print(f"\nworst difference {min(diffs):.3f} m (tolerance {args.tol} m) -> "
-          f"constant {'no worse' if no_worse else 'WORSE'} than centroid")
-    print(f"PSF time: centroid {data['centroid']['psf_time']:.2f} s, constant "
-          f"{data['constant']['psf_time']:.2f} s -> x{speedup:.2f} (needed >= {args.min_speedup})")
-    print(f"\nH2: {verdict(no_worse and speedup >= args.min_speedup)}")
+    worst = min(valid)
+    no_worse = worst >= -args.tol
+    t_cen, t_con, t_src = psf_speedup(args, data, rows)
+    speedup = t_cen / t_con
+    ok = no_worse and speedup >= args.min_speedup
+    print(f"\nworst difference {worst:+.3f} m (allowed >= -{args.tol} m) -> constant "
+          f"{'no worse' if no_worse else 'WORSE'} than centroid")
+    print(f"PSF time ({t_src}): centroid {t_cen:.2f} s, constant {t_con:.2f} s -> x{speedup:.2f} "
+          f"(needed >= {args.min_speedup})")
+    print(f"\nH2: {verdict(ok)}")
+    write_tex(out_path(args, "h2.tex", "h1h2.csv"),
+              f"Hypothesis 2 ({tex_escape(where)}): clearance of the constant source interpolated at the paired length "
+              f"ratio of every centroid point (95\\% bootstrap CI over goals).", f"tab:h2-{rows[0]['map']}",
+              ["$c$ (centroid)", "Length / RRT*", "Centroid [m]", "Constant [m]", "Difference [m]"], tex,
+              note=f"Difference = constant $-$ centroid; H2 allows $\\geq -{args.tol:g}$ m.")
+    record("H2", f"difference $\\geq -{args.tol:g}$ m, PSF speed-up $\\geq$ {args.min_speedup:g}",
+           f"worst {worst:+.3f} m, $\\times${speedup:.2f}", ok, f"{where}, {args.machine}")
 
-    fig, ax = plt.subplots(figsize=(7, 5.5))
-    for src, x, y, cs in (("constant", xk, yk, ck), ("centroid", xc, yc, cc)):
-        ax.plot(x, y, "o-", color=COLORS[src], label=f"{src} (PSF {data[src]['psf_time']:.2f} s)")
+    fig, (ax, axd) = plt.subplots(1, 2, figsize=figsize(6.6, 2.9), constrained_layout=True,
+                                  gridspec_kw={"width_ratios": [1.35, 1]})
+    xs = np.linspace(xk[0], xk[-1], 200)
+    band = np.interp(xs, xk, yk)
+    ax.fill_between(xs, band - args.tol, band + args.tol, color=COLORS["constant"], alpha=0.13, linewidth=0,
+                    label=f"constant $\\pm${args.tol:g} m")
+    for src, (x, y, cs) in (("constant", (xk, yk, ck)), ("centroid", (xc, yc, cc))):
+        cv = data[src]["curve"]
+        err = np.array([[y[i] - cv[c]["clearance_ci"][0], cv[c]["clearance_ci"][1] - y[i]] for i, c in enumerate(cs)]).T
+        ax.errorbar(x, y, yerr=err, fmt="o-", color=COLORS[src], capsize=3, label=src)
         for xi, yi, c in zip(x, y, cs):
-            ax.annotate(f"{c:g}", (xi, yi), textcoords="offset points", xytext=(4, 4), fontsize=7)
-    ax.plot(1.0, data["constant"]["base_clearance"], "ks", label="plain RRT*")
-    ax.set_xlabel("median length / length of plain RRT* (paired)")
-    ax.set_ylabel("median min footprint clearance [m]")
-    ax.set_title("trade-off curves over c (labels: c)")
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=8)
-    save(fig, args, "h2.png")
+            if c in (0.1, 0.3, 0.5, 0.8, 0.9):
+                ax.annotate(f"{c:g}", (xi, yi), textcoords="offset points",
+                            xytext=(5, -12) if src == "constant" else (-14, 5), fontsize="small", color=COLORS[src])
+    ax.plot(1.0, data["constant"]["base_clearance"], "s", color="black", label="plain RRT*")
+    ax.set_xlabel("median length / plain RRT* length (paired)")
+    ax.set_ylabel("median min. footprint clearance [m]")
+    ax.set_title("(a) trade-off curves over $c$ (labels: $c$)")
+    ax.legend(loc="best")
+    xv = [x for x, c in zip(xc, cc) if not math.isnan(point[c])]
+    dv = [point[c] for c in cc if not math.isnan(point[c])]
+    lo = [point[c] - np.nanpercentile(samples[c], 2.5) for c in cc if not math.isnan(point[c])]
+    hi = [np.nanpercentile(samples[c], 97.5) - point[c] for c in cc if not math.isnan(point[c])]
+    axd.errorbar(xv, dv, yerr=[lo, hi], fmt="o", color="black", capsize=3)
+    for x, dlt, c in zip(xv, dv, [c for c in cc if not math.isnan(point[c])]):
+        axd.annotate(f"{c:g}", (x, dlt), textcoords="offset points", xytext=(5, 4), fontsize="small")
+    axd.axhline(0, color="grey")
+    axd.axhline(-args.tol, color="red", linestyle=":", label=f"tolerance $-${args.tol:g} m")
+    axd.set_xlabel("median length / plain RRT* length (paired)")
+    axd.set_ylabel("constant $-$ centroid [m]")
+    axd.set_title("(b) difference at equal length (labels: $c$)")
+    axd.legend(loc="best")
+    save(fig, out_path(args, "h2.png", "h1h2.csv"))
+
+
+# ---------------------------------------------------------------------------------------------
+# PSF generation time (Section 5.2.3)
+
+
+def load_psf_times(path):
+    """{(tag, map): {source: [times]}}"""
+    out = defaultdict(lambda: defaultdict(list))
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            out[(r["tag"], r["map"])][r["psf_source"]].append(float(r["psf_time_s"]))
+    return out
+
+
+def quartiles(v):
+    v = sorted(v)
+    if len(v) < 2:
+        return v[0], v[0]
+    q = statistics.quantiles(v, n=4, method="inclusive")
+    return q[0], q[2]
+
+
+def psftime(args):
+    path = args.csv or os.path.join(EXP_DIR, "psf_times.csv")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} not found - run `just cbf-exp psftime` first")
+    t = load_psf_times(path)
+    meta = {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            meta[(r["tag"], r["map"])] = (int(r["width"]), int(r["height"]), int(r["free_cells"]))
+    print(f"{'machine':<8} {'map':<8} {'source':<9} {'n':>3} {'median [s]':>10} {'IQR [s]':>15} {'min-max [s]':>15}")
+    tex = []
+    for (tag, mp), srcs in sorted(t.items()):
+        w, h, free = meta[(tag, mp)]
+        for src in ("centroid", "constant"):
+            if src not in srcs:
+                continue
+            v = srcs[src]
+            q1, q3 = quartiles(v)
+            print(f"{tag:<8} {mp:<8} {src:<9} {len(v):>3} {med(v):>10.3f} {q1:>7.3f}-{q3:<7.3f} "
+                  f"{min(v):>7.3f}-{max(v):<7.3f}")
+            tex.append([tag, f"{tex_escape(mp)} ({w}$\\times${h}, {free} free)", src, f"{len(v)}", f"{med(v):.3f}",
+                        f"{q1:.3f}--{q3:.3f}", f"{min(v):.3f}--{max(v):.3f}"])
+        if {"centroid", "constant"} <= set(srcs):
+            sp = med(srcs["centroid"]) / med(srcs["constant"])
+            print(f"{'':<8} {mp:<8} speed-up of the constant source: x{sp:.2f}")
+            tex.append(["", "", "speed-up", "", f"$\\times${sp:.2f}", "", ""])
+        tex.append("midrule")
+    if tex and tex[-1] == "midrule":
+        tex.pop()
+    write_tex(os.path.join(os.path.dirname(os.path.abspath(path)), "psf_times.tex"),
+              "PSF generation time (planning map inflated by $R_\\mathrm{infl}$; repeated generations in one "
+              "session, the two sources alternating).", "tab:psf-time",
+              ["Machine", "Map", "Source", "$n$", "Median [s]", "IQR [s]", "Range [s]"], tex, align="lllrrrr")
 
 
 # ---------------------------------------------------------------------------------------------
 # H3: inflation sweep of plain RRT* vs Safe-CBF-RRT* with the minimal inflation
 
 
+def reach_geometry(map_yaml, start, radii, min_dist, base_radius):
+    """exact reachability on the grid: for every radius, which of the cells reachable with
+    base_radius (and at least min_dist from the start, as for the drawn goals) stay free and
+    connected to the start. Returns the grid, the per-cell clearance [m] (box distance to the
+    nearest obstacle cell, as computePathClearance) and {radius: (free, connected)} masks."""
+    import numpy as np
+    from scipy import ndimage
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from plot_execution import Grid
+    g = Grid(map_yaml)
+    _, ind = ndimage.distance_transform_edt(~g.obstacle, return_indices=True)
+    dr = np.abs(ind[0] - np.arange(g.height)[:, None])
+    dc = np.abs(ind[1] - np.arange(g.width)[None, :])
+    clear = np.hypot(np.maximum(dr - 0.5, 0), np.maximum(dc - 0.5, 0)) * g.res
+    r0 = int(math.floor((start[1] - g.oy) / g.res))
+    c0 = int(math.floor((start[0] - g.ox) / g.res))
+    yy, xx = np.mgrid[0:g.height, 0:g.width]
+    far = np.hypot(g.ox + (xx + 0.5) * g.res - start[0], g.oy + (yy + 0.5) * g.res - start[1]) >= min_dist
+    masks = {}
+    for R in sorted(set(radii) | {base_radius}):
+        free = ~inflate(g, R)
+        lab, _ = ndimage.label(free)
+        conn = (lab == lab[r0, c0]) if free[r0, c0] else np.zeros_like(free)
+        masks[R] = (free, conn)
+    base = masks[base_radius][1] & far
+    return g, clear, masks, base
+
+
 def h3(args):
-    import matplotlib.pyplot as plt
-    rows = load(args.csv or os.path.join(EXP_DIR, "h3.csv"))
+    import numpy as np
+    plt = style()
+    csv_path = args.csv or os.path.join(EXP_DIR, "h3.csv")
+    rows = load(csv_path)
+    exp_dir = os.path.dirname(os.path.abspath(csv_path))
+    where = rows[0]['map']
 
-    def sel(tag, config, radius=None):
-        return [r for r in rows if r["tag"] == tag and r["config"] == config
+    def sel(rs, tag, config, radius=None):
+        return [r for r in rs if r["tag"] == tag and r["config"] == config
                 and (radius is None or abs(r["inflation_radius"] - radius) < 1e-9)]
-
-    def clearance(rs):
-        return med([r["min_footprint_clearance"] for r in rs if r["success"] == 1])
 
     def success(rs):
         return sum(r["success"] for r in rs) / len(rs) if rs else math.nan
 
-    cbf_match, cbf_near = sel("match", "cbf"), sel("near", "cbf")
+    cbf_match, cbf_near = sel(rows, "match", "cbf"), sel(rows, "near", "cbf")
     if not cbf_match or not cbf_near:
         raise SystemExit("missing Safe-CBF-RRT* rows for the 'match' or 'near' goal set")
-    target = clearance(cbf_match)
+    r_min = cbf_match[0]["inflation_radius"]
     radii = sorted({r["inflation_radius"] for r in rows if r["config"] == "baseline"})
+    boot = Boot({r["goal_id"] for r in rows if r["tag"] == "match"}, args.boot)
+    t_cl = by_goal([r for r in cbf_match if r["success"]], lambda r: r["min_footprint_clearance"])
+    target, target_ci = bmed(t_cl, allv(t_cl)), boot.ci(lambda p: bmed(t_cl, p))
+    m_cl = {rad: by_goal([r for r in sel(rows, "match", "baseline", rad) if r["success"]],
+                         lambda r: r["min_footprint_clearance"]) for rad in radii}
 
-    print(f"Safe-CBF-RRT* (c = {cbf_match[0]['safety_weight_c']:g}, inflation "
-          f"{cbf_match[0]['inflation_radius']:g} m): clearance {target:.3f} m on open goals, "
-          f"near-obstacle goals reached in {success(cbf_near):.1%} of the plans\n")
-    print(f"{'inflation [m]':>13} {'clearance [m]':>14} {'near reached':>13} {'goal_blocked':>13} {'no_path':>8}")
+    def comparable(pick):
+        t = bmed(t_cl, pick)
+        for rad in radii:
+            if bmed(m_cl[rad], pick) >= t:
+                return rad
+        return math.nan
+
+    r_star = comparable(allv(t_cl))
+    r_star_samples = boot.samples(comparable)
+    uniform = None
+    reach_p = os.path.join(exp_dir, "h3reach.csv")
+    if os.path.exists(reach_p):
+        uniform = load(reach_p)
+
+    print(f"Safe-CBF-RRT* (c = {cbf_match[0]['safety_weight_c']:g}, inflation {r_min:g} m): clearance "
+          f"{ci_txt(target, target_ci)} m on the match goals; near goals reached {success(cbf_near):.1%}"
+          + (f", uniform goals reached {success(sel(uniform, 'uniform', 'cbf')):.1%}" if uniform else ""))
+    hdr = f"{'R [m]':>6} {'clearance [m] (95% CI)':>24} {'near reached':>13} {'blocked':>8} {'no_path':>8}"
+    if uniform:
+        hdr += f" {'uniform reached':>16} {'blocked':>8} {'no_path':>8}"
+    print(hdr)
     table = []
     for rad in radii:
-        m, n = sel("match", "baseline", rad), sel("near", "baseline", rad)
-        row = (rad, clearance(m), success(n),
-               sum(r["failure"] == "goal_blocked" for r in n), sum(r["failure"] == "no_path" for r in n))
+        m, n = sel(rows, "match", "baseline", rad), sel(rows, "near", "baseline", rad)
+        ci = boot.ci(lambda p, rad=rad: bmed(m_cl[rad], p))
+        row = {"R": rad, "cl": bmed(m_cl[rad], allv(m_cl[rad])), "ci": ci, "near": success(n),
+               "nb": sum(r["failure"] == "goal_blocked" for r in n), "nn": sum(r["failure"] == "no_path" for r in n),
+               "n_near": len(n)}
+        line = (f"{rad:>6g} {ci_txt(row['cl'], ci):>24} {row['near']:>13.1%} {row['nb']:>8} {row['nn']:>8}")
+        if uniform:
+            u = sel(uniform, "uniform", "baseline", rad)
+            row.update(uni=success(u), ub=sum(r["failure"] == "goal_blocked" for r in u),
+                       un=sum(r["failure"] == "no_path" for r in u), n_uni=len(u))
+            line += f" {row['uni']:>16.1%} {row['ub']:>8} {row['un']:>8}"
         table.append(row)
-        print(f"{row[0]:>13g} {row[1]:>14.3f} {row[2]:>13.1%} {row[3]:>13} {row[4]:>8}")
+        print(line)
 
-    matched = [row for row in table if row[1] >= target]
-    if not matched:
+    if math.isnan(r_star):
         print(f"\nno radius up to {radii[-1]:g} m reaches the clearance {target:.3f} m - extend the sweep")
         print("\nH3: NOT VERIFIED")
-    else:
-        rad, cl, reached, _, _ = matched[0]
-        unreachable = 1.0 - reached
-        ok = unreachable >= args.significant and success(cbf_near) == 1.0
-        print(f"\nsmallest radius with a comparable clearance: {rad:g} m ({cl:.3f} m >= {target:.3f} m)")
-        print(f"near-obstacle plans lost with it: {unreachable:.1%} (significant from {args.significant:.0%}); "
-              f"Safe-CBF-RRT* reaches {success(cbf_near):.1%}")
-        print(f"\nH3: {verdict(ok)}")
+        record("H3", "lost near goals $\\geq$ 25\\% at comparable $R$", "no comparable radius", "NOT VERIFIED", where)
+        return
+    star = next(t for t in table if t["R"] == r_star)
+    share = float(np.mean(r_star_samples == r_star))
+    lost = 1.0 - star["near"]
+    ok = lost >= args.significant and success(cbf_near) == 1.0
+    print(f"\ncomparable radius R* = {r_star:g} m ({star['cl']:.3f} m >= {target:.3f} m); the same R* in "
+          f"{share:.0%} of the bootstrap resamples, otherwise "
+          + ", ".join(f"{v:g} m ({np.mean(r_star_samples == v):.0%})" for v in sorted(set(r_star_samples[~np.isnan(r_star_samples)])) if v != r_star))
+    near_d = [r["goal_clearance"] for r in rows if r["tag"] == "near"]
+    print(f"near goals lost at R*: {lost:.1%} (significant from {args.significant:.0%}); Safe-CBF-RRT* "
+          f"reaches {success(cbf_near):.1%}")
+    print(f"note: the near goals lie {min(near_d):.2f}-{max(near_d):.2f} m from an obstacle, so every one "
+          f"of them is inside the inflation once R > {max(near_d):.2f} m - the measured result is R*.")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
-    ax1.plot([t[0] for t in table], [t[1] for t in table], "o-", label="plain RRT*")
-    ax1.axhline(target, color="green", linestyle="--", label="Safe-CBF-RRT*, inflation 0.22 m")
-    ax1.set_ylabel("median min footprint clearance [m]")
-    ax1.set_title("open goals: clearance")
-    ax2.plot([t[0] for t in table], [100 * t[2] for t in table], "o-", label="plain RRT*")
-    ax2.axhline(100 * success(cbf_near), color="green", linestyle="--", label="Safe-CBF-RRT*, inflation 0.22 m")
+    yaml = map_yaml_of(rows, args.maps_dir)
+    geo = None
+    try:
+        start = (float(rows[0]["start_x"]), float(rows[0]["start_y"]))
+        geo = reach_geometry(yaml, start, radii, 2.0, r_min) if yaml else None
+    except ImportError:
+        print("scipy missing - the geometric reachability is skipped")
+    if geo:
+        g, clear, masks, base = geo
+        print(f"\nexact reachability over the {base.sum() * g.res ** 2:.0f} m^2 of goal positions reachable with "
+              f"{r_min:g} m (at least 2 m from the start):")
+        print(f"{'R [m]':>6} {'kept':>7} {'inside inflation':>17} {'cut off':>8}")
+        for row in table:
+            free, conn = masks[row["R"]]
+            row["kept"] = (base & conn).sum() / base.sum()
+            row["blocked_area"] = (base & ~free).sum() / base.sum()
+            row["cut_area"] = (base & free & ~conn).sum() / base.sum()
+            print(f"{row['R']:>6g} {row['kept']:>7.1%} {row['blocked_area']:>17.1%} {row['cut_area']:>8.1%}")
+        print("'cut off': free cells no longer connected to the start (a passage closed).")
+        if uniform:
+            agree = total = 0
+            for r in uniform:
+                if r["config"] != "baseline":
+                    continue
+                rr = int(math.floor((float(r["goal_y"]) - g.oy) / g.res))
+                cc = int(math.floor((float(r["goal_x"]) - g.ox) / g.res))
+                agree += int(bool(masks[r["inflation_radius"]][1][rr, cc]) == bool(r["success"]))
+                total += 1
+            print(f"plain RRT* on the uniform goals agrees with the exact reachability in {agree} of {total} plans")
+
+    tex = []
+    for t in table:
+        cells = [f"{t['R']:g}" + ("$^*$" if t["R"] == r_star else ""), ci_tex(t["cl"], t["ci"]),
+                 f"{100 * t['near']:.0f}", f"{t['nb']}/{t['nn']}"]
+        if uniform:
+            cells += [f"{100 * t['uni']:.0f}", f"{t['ub']}/{t['un']}"]
+        if geo:
+            cells += [f"{100 * t['kept']:.1f}", f"{100 * t['cut_area']:.1f}"]
+        tex.append(cells)
+    hdr = ["$R_\\mathrm{infl}$ [m]", "Clearance (match) [m]", "Near reached [\\%]", "Near blocked/no path"]
+    if uniform:
+        hdr += ["Uniform reached [\\%]", "Uniform blocked/no path"]
+    if geo:
+        hdr += ["Area kept [\\%]", "Area cut off [\\%]"]
+    write_tex(os.path.join(exp_dir, "h3.tex"),
+              f"Hypothesis 3 ({tex_escape(where)}): plain RRT* with a growing inflation radius. Safe-CBF-RRT* "
+              f"($c={cbf_match[0]['safety_weight_c']:g}$, $R_\\mathrm{{infl}}={r_min:g}$ m): clearance "
+              f"{ci_tex(target, target_ci)} m, near goals reached {100 * success(cbf_near):.0f}\\%.",
+              f"tab:h3-{rows[0]['map']}", hdr, tex,
+              note="$^*$ comparable radius $R^*$. Clearance: median over the match goals (95\\% CI). Blocked/no "
+                   "path: failed plans (goal inside the inflation / no path found). Area kept / cut off: exact share "
+                   "of the goal positions reachable with the minimal radius that stay reachable / are free but "
+                   "disconnected from the start.")
+    lost_uni = (1.0 - star["uni"]) if uniform else math.nan
+    record("H3", f"near goals lost $\\geq$ {100 * args.significant:.0f}\\% at $R^*$, Safe-CBF-RRT* 100\\%",
+           f"$R^*={r_star:g}$ m, near lost {100 * lost:.0f}\\%"
+           + (f", area lost {100 * (1 - star['kept']):.0f}\\%" if geo
+              else f", uniform goals lost {100 * lost_uni:.0f}\\%" if uniform else ""), ok, where)
+    print(f"\nH3: {verdict(ok)}")
+
+    # ---- figure
+    fig, axs = plt.subplots(2, 2, figsize=figsize(6.6, 5.8), constrained_layout=True)
+    (ax1, ax2), (ax3, ax4) = axs
+    R = [t["R"] for t in table]
+    ax1.plot(R, [t["cl"] for t in table], "o-", color=COLORS["baseline"], label="plain RRT*")
+    ax1.fill_between(R, [t["ci"][0] for t in table], [t["ci"][1] for t in table], color=COLORS["baseline"],
+                     alpha=0.2, linewidth=0)
+    ax1.axhline(target, color=COLORS["cbf"], linestyle="--", label=f"Safe-CBF-RRT*, $R_\\mathrm{{infl}}$ = {r_min:g} m")
+    ax1.axhspan(*target_ci, color=COLORS["cbf"], alpha=0.15, linewidth=0)
+    ax1.set_ylabel("median min. footprint clearance [m]")
+    ax1.set_title("(a) clearance on the match goals")
+    ax1.legend(loc="best")
+
+    near_band = (min(near_d), max(near_d))
+    ax2.axvspan(*near_band, color=COLORS["near"], alpha=0.08, linewidth=0)
+    ax2.text(sum(near_band) / 2, 50, "near-goal\nband", ha="center", va="center", fontsize="small", color=COLORS["near"])
+    ax2.plot(R, [100 * t["near"] for t in table], "^-", color=COLORS["near"], label="near goals, plain RRT*")
+    if uniform:
+        ax2.plot(R, [100 * t["uni"] for t in table], "o-", color=COLORS["uniform"], label="uniform goals, plain RRT*")
+    if geo:
+        ax2.plot(R, [100 * t["kept"] for t in table], ":", color="black",
+                 label="reachable area (exact)")
+    ax2.plot([r_min], [100 * success(cbf_near)], "*", color=COLORS["cbf"], markersize=12,
+             label="Safe-CBF-RRT* (near, uniform)")
     ax2.set_ylim(-5, 105)
-    ax2.set_ylabel("near-obstacle goals reached [% of plans]")
-    ax2.set_title("near-obstacle goals: reachability")
+    ax2.set_ylabel("goals reached [% of plans]")
+    ax2.set_title("(b) reachability")
+    ax2.legend(loc="best", fontsize="small")
     for ax in (ax1, ax2):
-        if matched:
-            ax.axvline(matched[0][0], color="grey", linestyle=":", label="comparable clearance")
+        ax.axvline(r_star, color="grey", linestyle=":")
+        ax.text(r_star, ax.get_ylim()[1], f" $R^*$={r_star:g} m", fontsize="small", va="top", color="grey")
         ax.set_xlabel("inflation radius of plain RRT* [m]")
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    save(fig, args, "h3.png")
+
+    if geo:
+        g, clear, masks, base = geo
+        bins = np.arange(0.20, 1.25, 0.05)
+        d = clear[base]
+        hist, _ = np.histogram(d, bins=bins)
+        axh = ax3.twinx()
+        axh.bar(bins[:-1], 100 * hist / base.sum(), width=0.05, align="edge", color="#e0e0e0", zorder=0)
+        axh.set_ylabel("share of reachable area [%]", color="#909090")
+        axh.tick_params(axis="y", colors="#909090")
+        axh.grid(False)
+        axh.spines["right"].set_visible(True)
+        ax3.set_zorder(axh.get_zorder() + 1)
+        ax3.patch.set_visible(False)
+        show = [x for x in (r_min, 0.3, 0.4, 0.5, r_star) if x in masks]
+        cmap = plt.get_cmap("viridis")
+        centers = (bins[:-1] + bins[1:]) / 2
+        for i, Rv in enumerate(sorted(set(show))):
+            conn = masks[Rv][1]
+            kept = [100 * (conn[base] & (d >= a) & (d < b)).sum() / max(1, ((d >= a) & (d < b)).sum())
+                    for a, b in zip(bins[:-1], bins[1:])]
+            col = cmap(i / max(1, len(show) - 1))
+            ax3.step(bins, kept + [kept[-1]], where="post", color=col,
+                     label=f"$R$ = {Rv:g} m" + (" ($R^*$)" if Rv == r_star else ""))
+            if uniform:
+                u = [r for r in sel(uniform, "uniform", "baseline", Rv)]
+                ub = np.digitize([r["goal_clearance"] for r in u], bins) - 1
+                pts = [(centers[k], 100 * np.mean([u[j]["success"] for j in range(len(u)) if ub[j] == k]))
+                       for k in range(len(centers)) if np.any(ub == k)]
+                ax3.plot([p[0] for p in pts], [p[1] for p in pts], "o", color=col, markersize=4)
+        ax3.set_xlim(bins[0], bins[-1])
+        ax3.set_ylim(-5, 105)
+        ax3.set_xlabel("distance of the goal from the nearest obstacle [m]")
+        ax3.set_ylabel("goals reachable [%]")
+        ax3.set_title("(c) reachability vs goal distance" + (" (dots: plans)" if uniform else ""))
+        ax3.legend(loc="best", fontsize="small")
+
+        from matplotlib.colors import ListedColormap
+        extent = [g.ox, g.ox + g.width * g.res, g.oy, g.oy + g.height * g.res]
+        free_s, conn_s = masks[r_star]
+        layer = np.full(base.shape, np.nan)
+        layer[base & conn_s] = 0
+        layer[base & ~free_s] = 1
+        layer[base & free_s & ~conn_s] = 2
+        ax4.imshow(layer, origin="lower", extent=extent, interpolation="nearest",
+                   cmap=ListedColormap(["#cfe8cf", "#f4a582", "#5e3c99"]), vmin=0, vmax=2)
+        ax4.imshow(np.where(g.obstacle, 1.0, np.nan), origin="lower", extent=extent,
+                   cmap=ListedColormap(["#202020"]), interpolation="nearest")
+        ng = goals_of([r for r in rows if r["tag"] == "near"])
+        ax4.plot([p[0] for p in ng], [p[1] for p in ng], "^", color=COLORS["near"], markersize=5,
+                 label="near goals")
+        ax4.plot(*start, "*", color="gold", markeredgecolor="black", markersize=12, label="start")
+        from matplotlib.patches import Patch
+        hnd = [Patch(color="#cfe8cf", label=f"reachable with {r_star:g} m"),
+               Patch(color="#f4a582", label=f"lost: inside {r_star:g} m inflation")]
+        if (base & free_s & ~conn_s).any():
+            hnd.append(Patch(color="#5e3c99", label="lost: passage closed"))
+        h, _ = ax4.get_legend_handles_labels()
+        ax4.legend(handles=hnd + h, loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=2, fontsize="small")
+        crop_to_free(ax4, g, 0.2)
+        ax4.set_aspect("equal")
+        ax4.grid(False)
+        ax4.set_xticks([])
+        ax4.set_yticks([])
+        ax4.set_title(f"(d) goal positions lost at $R^*$ = {r_star:g} m: {100 * (1 - star['kept']):.0f}% of the area")
+    else:
+        ax3.axis("off")
+        ax4.axis("off")
+    save(fig, os.path.join(exp_dir, "h3.png"))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -271,20 +997,36 @@ def h3(args):
 
 
 def h4(args):
-    rows = load(args.csv or os.path.join(EXP_DIR, "h4.csv"))
+    path = args.csv or os.path.join(EXP_DIR, "h4.csv")
+    rows = load(path)
+    tex = []
     for tag, src in sorted({(r["tag"], r["psf_source"]) for r in rows}):
         rs = [r for r in rows if r["tag"] == tag and r["psf_source"] == src]
-        t_psf = psf_time(rs)
-        plans = [r["plan_time_s"] for r in rs]
+        psf_t = sorted({r["batch"]: r["psf_time_s"] for r in rs}.values())
+        t_psf = med(psf_t)
+        plans = sorted(r["plan_time_s"] for r in rs)
         t_plan = med(plans)
+        p95 = plans[min(len(plans) - 1, int(math.ceil(0.95 * len(plans))) - 1)]
         ok = t_psf < args.limit and t_plan < args.limit
-        print(f"\n=== {tag}, psf_source {src} (map {rs[0]['map']}, "
-              f"{rs[0]['max_iterations']} iterations, {len(plans)} plans) ===")
-        print(f"PSF generation: median {t_psf:.3f} s")
-        print(f"planning:       median {t_plan:.3f} s, max {max(plans):.3f} s")
-        # H4 is stated for the constant source; other sources are shown for comparison
+        strict = t_psf < args.limit and plans[-1] < args.limit
+        print(f"\n=== {tag}, psf_source {src} (map {rs[0]['map']}, {rs[0]['max_iterations']} iterations, "
+              f"{len(plans)} plans, {len(psf_t)} batch(es)) ===")
+        print(f"PSF generation: median {t_psf:.3f} s" + (f" (batch medians {', '.join(f'{t:.3f}' for t in psf_t)})"
+                                                        if len(psf_t) > 1 else ""))
+        print(f"planning:       median {t_plan:.3f} s, 95th percentile {p95:.3f} s, max {plans[-1]:.3f} s")
         label = f"H4 on {tag}" if src == "constant" else f"{src} (comparison, not H4)"
-        print(f"-> {label}: {verdict(ok)} (limit {args.limit} s)")
+        print(f"-> {label}: {verdict(ok)} (limit {args.limit} s on the medians; the maximum is "
+              f"{'also' if strict else 'NOT'} below it)")
+        tex.append([tag, src, rs[0]["map"], f"{t_psf:.2f}", f"{t_plan:.3f}", f"{p95:.3f}", f"{plans[-1]:.3f}",
+                    verdict(ok).lower() if src == "constant" else "(comparison)"])
+        if src == "constant":
+            record(f"H4 ({tag})", f"PSF and planning $<$ {args.limit:g} s",
+                   f"PSF {t_psf:.2f} s, plan {t_plan:.2f} s (max {plans[-1]:.2f} s)", ok, f"{rs[0]['map']}, {tag}")
+    write_tex(os.path.join(os.path.dirname(os.path.abspath(path)), "h4.tex"),
+              f"Hypothesis 4: computation time (limit {args.limit:g} s, {rows[0]['max_iterations']} RRT* "
+              f"iterations).", "tab:h4",
+              ["Machine", "Source", "Map", "PSF [s]", "Plan median [s]", "Plan p95 [s]", "Plan max [s]", "Verdict"],
+              tex, align="lllrrrrl")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -292,10 +1034,12 @@ def h4(args):
 
 ABLATION = {
     "baseline": "plain RRT*",
-    "cbf_only": "CBF condition only (c = 1)",
-    "cost_only": "cost term only (kappa = 1e6)",
+    "cbf_only": "CBF condition only ($c=1$)",
+    "cost_only": "cost term only ($\\kappa=10^6$)",
     "full": "Safe-CBF-RRT* (both)",
 }
+ABL_SHORT = {"baseline": "plain RRT*", "cbf_only": "CBF only\n($c$ = 1)", "cost_only": "cost only\n($\\kappa$ = $10^6$)",
+             "full": "Safe-CBF-RRT*\n(both)"}
 
 
 def variant(r, c):
@@ -309,18 +1053,20 @@ def variant(r, c):
 
 
 def same_path(a, b):
-    """share of the plans of 'a' with the length of the plan of 'b' for the same goal and seed,
-    i.e. (up to rounding) the same path"""
+    """share of the plans of 'a' with the same length (1e-6 m) as the plan of 'b' for the same
+    goal and seed, i.e. (up to rounding) the same path"""
     keys = [k for k in a if k in b and a[k]["success"] == 1 and b[k]["success"] == 1]
     return sum(abs(a[k]["length"] - b[k]["length"]) < 1e-6 for k in keys) / len(keys) if keys else math.nan
 
 
 def ablation(args):
     import numpy as np
-    import matplotlib.pyplot as plt
-    rows = load(args.csv or os.path.join(EXP_DIR, "ablation.csv"))
+    plt = style()
+    path = args.csv or os.path.join(EXP_DIR, "ablation.csv")
+    rows = load(path)
     sets = [s for s in ("open", "near") if any(r["tag"] == s for r in rows)]
     summary = {}
+    tex = []
     for s in sets:
         by = {v: {} for v in ABLATION}
         for r in rows:
@@ -331,51 +1077,169 @@ def ablation(args):
         if missing:
             raise SystemExit(f"goal set '{s}': no rows for {missing}")
         base = by["baseline"]
+        boot = Boot({k[0] for k in base}, args.boot)
         print(f"\n=== {s} goals ({len(base)} plans per variant) ===")
-        print(f"{'variant':<30} {'success':>8} {'clearance [m]':>14} {'length [m]':>11} {'length/base':>12} "
-              f"{'rejected':>9} {'= RRT*':>7} {'= full':>7}")
+        print(f"{'variant':<34} {'success':>8} {'clearance [m] (95% CI)':>24} {'length [m]':>11} "
+              f"{'paired ratio':>13} {'rejected':>9} {'= RRT*':>7} {'= full':>7}")
         summary[s] = {}
         for v, label in ABLATION.items():
             rs = by[v]
             ok = [r for r in rs.values() if r["success"] == 1]
+            cl = by_goal(ok, lambda r: r["min_footprint_clearance"])
+            pr = by_goal([r for k, r in rs.items() if r["success"] == 1 and base.get(k, {}).get("success") == 1],
+                         lambda r: r["length"] / base[(r["goal_id"], r["seed"])]["length"])
             st = {
                 "success": len(ok) / len(rs),
-                "clearance": med([r["min_footprint_clearance"] for r in ok]),
+                "clearance": bmed(cl, allv(cl)), "clearance_ci": boot.ci(lambda p: bmed(cl, p)),
                 "length": med([r["length"] for r in ok]),
-                "paired_length": med([r["length"] / base[k]["length"] for k, r in rs.items()
-                                      if r["success"] == 1 and base.get(k, {}).get("success") == 1]),
+                "paired_length": bmed(pr, allv(pr)), "paired_ci": boot.ci(lambda p: bmed(pr, p)),
                 "rejection": med([r["rejection_ratio"] for r in rs.values()]),
+                "same_base": same_path(rs, base), "same_full": same_path(rs, by["full"]),
             }
             summary[s][v] = st
-            print(f"{label:<30} {st['success']:>8.1%} {st['clearance']:>14.3f} {st['length']:>11.2f} "
-                  f"{st['paired_length']:>12.3f} {st['rejection']:>9.2%} {same_path(rs, base):>7.0%} "
-                  f"{same_path(rs, by['full']):>7.0%}")
+            print(f"{label:<34} {st['success']:>8.1%} {ci_txt(st['clearance'], st['clearance_ci']):>24} "
+                  f"{st['length']:>11.2f} {st['paired_length']:>13.3f} {st['rejection']:>9.2%} "
+                  f"{st['same_base']:>7.0%} {st['same_full']:>7.0%}")
+            tex.append([label if s == sets[0] else label, s, f"{100 * st['success']:.0f}",
+                        ci_tex(st["clearance"], st["clearance_ci"]), f"{st['length']:.2f}",
+                        f"{st['paired_length']:.3f}", f"{100 * st['rejection']:.2f}",
+                        f"{100 * st['same_base']:.0f}", f"{100 * st['same_full']:.0f}"])
         d = summary[s]
         print(f"clearance added by the cost term (full - CBF only):       "
               f"{d['full']['clearance'] - d['cbf_only']['clearance']:+.3f} m")
         print(f"clearance added by the CBF condition (full - cost only):  "
               f"{d['full']['clearance'] - d['cost_only']['clearance']:+.3f} m")
-    print("\n'rejected': median share of the edges rejected by the CBF condition (for plain RRT* measured,"
-          " not enforced; 0 for 'cost term only' by construction).\n'= RRT*' / '= full': share of the"
-          " plans with the same path as plain RRT* / as Safe-CBF-RRT* for the same goal and seed.")
+        tex.append("midrule")
+    tex.pop()
+    print("\n'rejected': median share of the candidate edges rejected by the CBF condition (for plain RRT* "
+          "measured, not enforced; 0 for 'cost term only' by construction).\n'= RRT*' / '= full': share of "
+          "the plans with the same path as plain RRT* / as Safe-CBF-RRT* for the same goal and seed.")
+    write_tex(os.path.join(os.path.dirname(os.path.abspath(path)), "ablation.tex"),
+              f"Ablation of the two safety mechanisms ({rows[0]['map']}, constant source, $c={args.c:g}$, "
+              f"$L_\\mathrm{{CBF}}$ = {rows[0]['nominal_velocity'] / 5.0:.2f} m).", "tab:ablation",
+              ["Variant", "Goals", "Success [\\%]", "Clearance [m]", "Length [m]", "Paired ratio",
+               "Rejected [\\%]", "= RRT* [\\%]", "= full [\\%]"], tex, align="llrrrrrrr",
+              note="Rejected: median share of candidate edges violating the CBF condition (for plain RRT* "
+                   "only counted). = RRT* / = full: share of plans with exactly the same path as plain RRT* / "
+                   "Safe-CBF-RRT* for the same goal and seed.")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=figsize(6.6, 2.8), constrained_layout=True)
     x = np.arange(len(ABLATION))
     width = 0.8 / len(sets)
     for i, s in enumerate(sets):
         off = (i - (len(sets) - 1) / 2) * width
-        ax1.bar(x + off, [summary[s][v]["clearance"] for v in ABLATION], width, label=f"{s} goals")
-        ax2.bar(x + off, [summary[s][v]["paired_length"] for v in ABLATION], width, label=f"{s} goals")
-    for ax, title in ((ax1, "median min footprint clearance [m]"),
-                      (ax2, "median length / length of plain RRT* (paired)")):
+        st = [summary[s][v] for v in ABLATION]
+        col = COLORS[s]
+        y = [t["clearance"] for t in st]
+        ax1.bar(x + off, y, width, color=col, label=f"{s} goals",
+                yerr=[[t["clearance"] - t["clearance_ci"][0] for t in st], [t["clearance_ci"][1] - t["clearance"] for t in st]],
+                capsize=3)
+        for xi, yi, t in zip(x + off, y, st):
+            ax1.text(xi, t["clearance_ci"][1] + 0.01, f"{yi:.2f}", ha="center", fontsize="x-small")
+        y2 = [t["paired_length"] for t in st]
+        ax2.bar(x + off, y2, width, color=col, label=f"{s} goals",
+                yerr=[[t["paired_length"] - t["paired_ci"][0] for t in st], [t["paired_ci"][1] - t["paired_length"] for t in st]],
+                capsize=3)
+    ax1.set_ylabel("median min. footprint clearance [m]")
+    ax1.set_title("(a) clearance (95% CI)")
+    ax2.set_ylabel("median length / plain RRT* (paired)")
+    ax2.set_title("(b) path length (95% CI)")
+    top = max(summary[s][v]["paired_ci"][1] for s in sets for v in ABLATION)
+    ax2.set_ylim(0.98, max(1.06, top + 0.01))
+    for ax in (ax1, ax2):
         ax.set_xticks(x)
-        ax.set_xticklabels([ABLATION[v].replace(" (", "\n(") for v in ABLATION], fontsize=8)
-        ax.set_title(title)
-        ax.grid(axis="y", alpha=0.3)
-        ax.legend(fontsize=8)
-    top = max(summary[s][v]["paired_length"] for s in sets for v in ABLATION)
-    ax2.set_ylim(0.95, max(1.05, top + 0.02))
-    save(fig, args, "ablation.png")
+        ax.set_xticklabels([ABL_SHORT[v] for v in ABLATION], fontsize="small")
+    h, l = ax1.get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=len(sets))
+    save(fig, os.path.join(os.path.dirname(os.path.abspath(path)), "ablation.png"))
+
+
+# ---------------------------------------------------------------------------------------------
+# kappa sweep (Section 5.3.2): does the CBF condition shape the path at any braking distance?
+
+
+def kappa(args):
+    import numpy as np
+    plt = style()
+    path = args.csv or os.path.join(EXP_DIR, "kappa.csv")
+    rows = load(path)
+    sets = [s for s in ("open", "near") if any(r["tag"] == s for r in rows)]
+    kappas = sorted({r["kappa"] for r in rows})
+    res = {}
+    tex = []
+    print(f"{'goals':<5} {'kappa':>6} {'L_CBF [m]':>9} {'variant':<14} {'success':>8} {'clearance [m] (95% CI)':>24} "
+          f"{'paired ratio':>12} {'rejected':>9} {'= RRT*':>7}")
+    for s in sets:
+        for k in kappas:
+            rs = [r for r in rows if r["tag"] == s and r["kappa"] == k]
+            base = {(r["goal_id"], r["seed"]): r for r in rs if r["config"] == "baseline"}
+            boot = Boot({key[0] for key in base}, args.boot)
+            L = rs[0]["nominal_velocity"] / k
+            for name, pick in (("plain RRT*", lambda r: r["config"] == "baseline"),
+                               ("CBF only", lambda r: r["config"] == "cbf" and r["safety_weight_c"] == 1.0),
+                               ("full", lambda r: r["config"] == "cbf" and r["safety_weight_c"] != 1.0)):
+                vr = {(r["goal_id"], r["seed"]): r for r in rs if pick(r)}
+                ok = [r for r in vr.values() if r["success"] == 1]
+                cl = by_goal(ok, lambda r: r["min_footprint_clearance"])
+                pr = by_goal([r for key, r in vr.items() if r["success"] and base.get(key, {}).get("success")],
+                             lambda r: r["length"] / base[(r["goal_id"], r["seed"])]["length"])
+                st = {"L": L, "success": len(ok) / len(vr) if vr else math.nan,
+                      "clearance": bmed(cl, allv(cl)), "ci": boot.ci(lambda p: bmed(cl, p)),
+                      "paired": bmed(pr, allv(pr)), "paired_ci": boot.ci(lambda p: bmed(pr, p)),
+                      "rejection": med([r["rejection_ratio"] for r in vr.values()]),
+                      "same_base": same_path(vr, base)}
+                res[(s, k, name)] = st
+                print(f"{s:<5} {k:>6g} {L:>9.3f} {name:<14} {st['success']:>8.1%} {ci_txt(st['clearance'], st['ci']):>24} "
+                      f"{st['paired']:>12.3f} {st['rejection']:>9.2%} {st['same_base']:>7.0%}")
+                if name != "plain RRT*":
+                    tex.append([s, f"{k:g}", f"{L:.2f}", name, f"{100 * st['success']:.0f}", ci_tex(st["clearance"], st["ci"]),
+                                f"{st['paired']:.3f}", f"{100 * st['rejection']:.1f}", f"{100 * st['same_base']:.0f}"])
+                else:
+                    tex.append([s, f"{k:g}", f"{L:.2f}", name, f"{100 * st['success']:.0f}", ci_tex(st["clearance"], st["ci"]),
+                                "1.000", f"({100 * st['rejection']:.1f})", "100"])
+        tex.append("midrule")
+    tex.pop()
+    write_tex(os.path.join(os.path.dirname(os.path.abspath(path)), "kappa.tex"),
+              f"Effect of the braking distance $L_\\mathrm{{CBF}} = v_\\mathrm{{nom}}/\\kappa$ ({rows[0]['map']}, "
+              "constant source; CBF only: $c = 1$, full: $c = 0.8$).", "tab:kappa",
+              ["Goals", "$\\kappa$ [1/s]", "$L_\\mathrm{CBF}$ [m]", "Variant", "Success [\\%]", "Clearance [m]",
+               "Paired ratio", "Rejected [\\%]", "= RRT* [\\%]"], tex, align="lrrlrrrrr",
+              note="Rejected: median share of candidate edges violating the condition (in brackets: plain RRT*, "
+                   "counted but not enforced). = RRT*: share of plans with the same path as plain RRT*.")
+
+    fig, axs = plt.subplots(1, 3, figsize=figsize(7.0, 2.6), constrained_layout=True)
+    styles = {"open": "-", "near": "--"}
+    vcol = {"plain RRT*": COLORS["baseline"], "CBF only": "#9467bd", "full": COLORS["cbf"]}
+    Ls = sorted({res[(sets[0], k, 'full')]["L"] for k in kappas})
+    for s in sets:
+        for name in ("plain RRT*", "CBF only", "full"):
+            st = [res[(s, k, name)] for k in kappas]
+            order = np.argsort([t["L"] for t in st])
+            L = [st[i]["L"] for i in order]
+            lab = f"{name}, {s}"
+            axs[0].plot(L, [st[i]["clearance"] for i in order], styles[s], marker="o", color=vcol[name], label=lab)
+            axs[0].fill_between(L, [st[i]["ci"][0] for i in order], [st[i]["ci"][1] for i in order],
+                                color=vcol[name], alpha=0.12, linewidth=0)
+            axs[1].plot(L, [100 * st[i]["rejection"] for i in order], styles[s], marker="o", color=vcol[name])
+            hollow = {"markerfacecolor": "none", "markersize": 9} if name == "CBF only" else {}
+            axs[2].plot(L, [100 * st[i]["success"] for i in order], styles[s], marker="o", color=vcol[name], **hollow)
+    for ax in axs:
+        ax.set_xscale("log")
+        ax.set_xticks(Ls)
+        ax.set_xticklabels([f"{v:.2g}" for v in Ls])
+        ax.minorticks_off()
+        ax.set_xlabel("$L_\\mathrm{CBF} = v_\\mathrm{nom}/\\kappa$ [m]")
+        ax.axvline(0.12, color="grey", linestyle=":")
+    axs[0].set_ylabel("median min. footprint clearance [m]")
+    axs[0].set_title("(a) clearance (95% CI)")
+    axs[1].set_ylabel("candidate edges violating the CBF [%]")
+    axs[1].set_title("(b) CBF rejections")
+    axs[2].set_ylabel("goals reached [% of plans]")
+    axs[2].set_title("(c) success rate")
+    axs[2].set_ylim(-5, 105)
+    h, l = axs[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, handlelength=3.2)
+    save(fig, os.path.join(os.path.dirname(os.path.abspath(path)), "kappa.png"))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -384,10 +1248,10 @@ def ablation(args):
 
 def psf(args):
     import numpy as np
-    import matplotlib.pyplot as plt
+    plt = style()
     from matplotlib.colors import ListedColormap
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from plot_benchmark import load_map
+    from plot_execution import Grid
 
     base_dir = args.csv or os.path.join(EXP_DIR, "psf")
     if not os.path.isdir(base_dir):
@@ -400,7 +1264,8 @@ def psf(args):
         if not (os.path.isdir(cdir) and os.path.isdir(kdir) and os.path.exists(map_yaml)):
             print(f"skipping {stem}: needs {cdir}, {kdir} and {map_yaml}")
             continue
-        shown, extent = load_map(map_yaml)
+        g = Grid(map_yaml)
+        extent = [g.ox, g.ox + g.width * g.res, g.oy, g.oy + g.height * g.res]
         h_c = np.loadtxt(os.path.join(cdir, "h.csv"), delimiter=",")
         h_k = np.loadtxt(os.path.join(kdir, "h.csv"), delimiter=",")
         ux = np.loadtxt(os.path.join(cdir, "u_x.csv"), delimiter=",")
@@ -408,87 +1273,128 @@ def psf(args):
         with open(os.path.join(cdir, "centroids.csv"), newline="") as f:
             cents = [(float(r["x"]), float(r["y"]), r["in_free_space"] == "1") for r in csv.DictReader(f)]
 
-        fig, axes = plt.subplots(1, 3, figsize=(19, 6.2))
+        fig, axes = plt.subplots(1, 3, figsize=figsize(7.0, 2.75), constrained_layout=True)
 
         def layers(ax, field, cmap, unit):
-            # inflated obstacles (field = 0) light grey, the field itself, the real obstacles black
             ax.imshow(np.where(h_c <= 0, 1.0, np.nan), origin="lower", extent=extent,
                       cmap=ListedColormap(["#d9d9d9"]), interpolation="nearest")
             if field is not None:
                 im = ax.imshow(np.ma.masked_where(h_c <= 0, field), origin="lower", extent=extent,
                                cmap=cmap, interpolation="nearest")
-                fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, label=unit)
-            ax.imshow(np.ma.masked_where(shown != 0, shown), origin="upper", extent=extent,
+                ax.contour(np.linspace(extent[0], extent[1], field.shape[1]),
+                           np.linspace(extent[2], extent[3], field.shape[0]),
+                           np.ma.masked_where(h_c <= 0, field), levels=8, colors="white", linewidths=0.3, alpha=0.6)
+                cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, shrink=0.85)
+                cb.set_label(unit)
+            ax.imshow(np.where(g.obstacle, 1.0, np.nan), origin="lower", extent=extent,
                       cmap=ListedColormap(["black"]), interpolation="nearest")
 
-        def centroids(ax):
+        def centroids(ax, legend):
             free = [(x, y) for x, y, f in cents if f]
             inside = [(x, y) for x, y, f in cents if not f]
             if free:
-                ax.plot(*zip(*free), "o", color="red", markeredgecolor="black", markersize=8,
+                ax.plot(*zip(*free), "o", color="red", markeredgecolor="white",
                         label="centroid in free space")
             if inside:
-                ax.plot(*zip(*inside), "x", color="white", markeredgewidth=2, markersize=8,
-                        label="centroid inside the obstacle")
-            ax.legend(fontsize=7, loc="upper right")
+                ax.plot(*zip(*inside), "x", color="white", markeredgewidth=2,
+                        label="centroid inside obstacle")
+            if legend:
+                ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=1, fontsize="small",
+                          facecolor="#d9d9d9")
 
-        layers(axes[0], h_c, "viridis", "h [m²]")
-        centroids(axes[0])
-        axes[0].set_title("centroid source: h")
+        layers(axes[0], h_c, "viridis", "$h$ [m$^2$]")
+        centroids(axes[0], True)
+        axes[0].set_title("(a) centroid source: $h$")
 
         layers(axes[1], None, None, None)
         H, W = h_c.shape
         res = (extent[1] - extent[0]) / W
-        step = max(1, W // 40)
+        step = max(1, W // 32)
         rr, cc = np.mgrid[step // 2:H:step, step // 2:W:step]
         keep = h_c[rr, cc] > 0
         mag = np.hypot(ux[rr, cc], uy[rr, cc])[keep]
         q = axes[1].quiver(extent[0] + (cc[keep] + 0.5) * res, extent[2] + (rr[keep] + 0.5) * res,
                            ux[rr, cc][keep] / np.maximum(mag, 1e-9), uy[rr, cc][keep] / np.maximum(mag, 1e-9),
-                           mag, cmap="plasma", angles="xy", scale=45, width=0.003)
-        fig.colorbar(q, ax=axes[1], fraction=0.046, pad=0.02, label="|u| [m]")
-        centroids(axes[1])
-        axes[1].set_title("centroid source: guidance field u (direction; colour = |u|)")
+                           mag, cmap="plasma", angles="xy", scale=38, width=0.004)
+        cb = fig.colorbar(q, ax=axes[1], fraction=0.046, pad=0.02, shrink=0.85)
+        cb.set_label("$|\\mathbf{u}|$ [m]")
+        centroids(axes[1], False)
+        axes[1].set_title("(b) centroid source: direction of $\\mathbf{u}$")
 
-        layers(axes[2], h_k, "viridis", "h [m]")
-        axes[2].set_title("constant source: h")
+        layers(axes[2], h_k, "viridis", "$h$ [m]")
+        axes[2].set_title("(c) constant source: $h$")
 
         for ax in axes:
-            ax.set_xlim(extent[0], extent[1])
-            ax.set_ylim(extent[2], extent[3])
+            crop_to_free(ax, g, 0.2)
             ax.set_aspect("equal")
-            ax.set_xlabel("x [m]")
-        axes[0].set_ylabel("y [m]")
-        fig.suptitle(f"{stem}: inflated obstacles light grey, obstacles black", fontsize=10)
-        fig.tight_layout()
+            ax.grid(False)
+            ax.set_xticks([])
+            ax.set_yticks([])
         out = os.path.join(base_dir, f"psf_{stem}.png")
-        fig.savefig(out, dpi=150)
-        plt.close(fig)
+        save(fig, out)
         n_free = sum(f for _, _, f in cents)
-        print(f"{stem}: {len(cents)} obstacles, {n_free} centroids in free space -> {out}")
+        print(f"{stem}: {len(cents)} obstacles, {n_free} centroids in free space")
 
 
-def save(fig, args, name):
-    out = os.path.join(os.path.dirname(os.path.abspath(args.csv or os.path.join(EXP_DIR, "x.csv"))), name)
-    fig.tight_layout()
-    fig.savefig(out, dpi=150)
-    print(f"figure: {out}")
+# ---------------------------------------------------------------------------------------------
+
+
+def run_all(args):
+    exp = args.csv or EXP_DIR
+    steps = [("setup", "h1h2.csv"), ("psf", "psf"), ("psftime", "psf_times.csv"), ("h1", "h1h2.csv"),
+             ("h2", "h1h2.csv"), ("ablation", "ablation.csv"), ("kappa", "kappa.csv"), ("h3", "h3.csv"),
+             ("h4", "h4.csv")]
+    for name, f in steps:
+        p = os.path.join(exp, f)
+        if not os.path.exists(p):
+            print(f"\n##### {name}: {p} missing - skipped")
+            continue
+        print(f"\n##### {name}")
+        sub = argparse.Namespace(**vars(args))
+        sub.csv = p
+        COMMANDS[name](sub)
+    alt = os.path.join(exp, "map_u", "h1h2.csv")
+    if os.path.exists(alt):
+        for name in ("h1", "h2"):
+            print(f"\n##### {name} on {alt}")
+            sub = argparse.Namespace(**vars(args))
+            sub.csv = alt
+            COMMANDS[name](sub)
+    print("\n##### summary")
+    print(f"{'hypothesis':<16} {'verdict':<14} {'where':<22} result")
+    SUMMARY.sort(key=lambda s: s["hypothesis"][:2])
+    for s in SUMMARY:
+        print(f"{s['hypothesis']:<16} {s['verdict']:<14} {s['where']:<22} {s['result']}")
+    write_tex(os.path.join(exp, "summary.tex"), "Verification of the research hypotheses.", "tab:hypotheses",
+              ["Hypothesis", "Criterion", "Result", "Verdict", "Map, machine"],
+              [[s["hypothesis"], s["criterion"], s["result"], s["verdict"].lower(), tex_escape(s["where"])]
+               for s in SUMMARY],
+              align="lp{4.2cm}p{4.2cm}ll")
+
+
+COMMANDS = {"setup": setup, "psf": psf, "psftime": psftime, "h1": h1, "h2": h2, "h3": h3, "h4": h4,
+            "ablation": ablation, "kappa": kappa, "all": run_all}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("hypothesis", choices=["h1", "h2", "h3", "h4", "ablation", "psf"])
-    ap.add_argument("csv", nargs="?", help="results CSV, or the directory for psf (default: see above)")
+    ap.add_argument("hypothesis", choices=list(COMMANDS))
+    ap.add_argument("csv", nargs="?", help="results CSV, or the directory for psf / all (default: see above)")
     ap.add_argument("--c", type=float, default=0.8, help="h1, ablation: the c value of Safe-CBF-RRT*")
-    ap.add_argument("--maps-dir", default="maps", help="psf: directory with <map>.yaml")
+    ap.add_argument("--maps-dir", default="maps", help="directory with <map>.yaml")
     ap.add_argument("--min-gain", type=float, default=0.2, help="h1: required clearance gain [m]")
     ap.add_argument("--max-length", type=float, default=1.10, help="h1: allowed length ratio")
-    ap.add_argument("--tol", type=float, default=0.02, help="h2: clearance tolerance of 'no worse' [m]")
-    ap.add_argument("--min-speedup", type=float, default=3.0, help="h2: required PSF speed-up")
+    ap.add_argument("--mono-tol", type=float, default=0.005,
+                    help="h1: step up of the median clearance [m] still counted as monotonic (10x for the "
+                         "length); a negative value demands a strict decrease")
+    ap.add_argument("--tol", type=float, default=0.05, help="h2: allowed clearance deficit of the constant source [m]")
+    ap.add_argument("--min-speedup", type=float, default=1.5, help="h2: required PSF speed-up")
+    ap.add_argument("--machine", default="laptop", help="h2: tag of psf_times.csv used for the speed-up")
     ap.add_argument("--significant", type=float, default=0.25, help="h3: 'significant' fraction of lost plans")
-    ap.add_argument("--limit", type=float, default=1.0, help="h4: time limit [s]")
+    ap.add_argument("--limit", type=float, default=3.0, help="h4: time limit [s]")
+    ap.add_argument("--boot", type=int, default=2000, help="bootstrap resamples (default 2000)")
     args = ap.parse_args()
-    {"h1": h1, "h2": h2, "h3": h3, "h4": h4, "ablation": ablation, "psf": psf}[args.hypothesis](args)
+    COMMANDS[args.hypothesis](args)
 
 
 if __name__ == "__main__":

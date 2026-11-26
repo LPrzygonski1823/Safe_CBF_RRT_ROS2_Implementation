@@ -102,10 +102,10 @@ def pose_clearance(g, x, y, yaw, length, width, radius):
     return min(radius, float(best.min()))
 
 
-def plan_clearance(g, path, length, width, radius):
-    """min footprint clearance along a polyline, heading = segment tangent; every segment is
-    sampled every map resolution including both ends (as computePathClearance)"""
-    best, yaw = radius, 0.0
+def plan_profile(g, path, length, width, radius):
+    """(distance along the path, footprint clearance) at the samples of computePathClearance:
+    every segment sampled every map resolution including both ends, heading = segment tangent"""
+    out, yaw, s0 = [], 0.0, 0.0
     for (x1, y1), (x2, y2) in zip(path[:-1], path[1:]):
         seg = math.hypot(x2 - x1, y2 - y1)
         if seg > 1e-9:
@@ -113,8 +113,16 @@ def plan_clearance(g, path, length, width, radius):
         n = max(1, math.ceil(seg / g.res))
         for s in range(n + 1):
             t = s / n
-            best = min(best, pose_clearance(g, x1 + t * (x2 - x1), y1 + t * (y2 - y1), yaw, length, width, radius))
-    return best
+            out.append((s0 + t * seg,
+                        pose_clearance(g, x1 + t * (x2 - x1), y1 + t * (y2 - y1), yaw, length, width, radius)))
+        s0 += seg
+    return np.array(out).reshape(-1, 2)
+
+
+def plan_clearance(g, path, length, width, radius):
+    """min footprint clearance along a polyline (the same metric as min_footprint_clearance)"""
+    prof = plan_profile(g, path, length, width, radius)
+    return min(radius, float(prof[:, 1].min())) if len(prof) else radius
 
 
 # ---------------------------------------------------------------------------------------------
@@ -171,11 +179,116 @@ def plot_run(name, plan, driven, clear, m, shown, extent, args, out):
     ax.set_ylabel("y [m]")
     ax.set_title(f"{name}: footprint clearance plan {m['plan_fp_clearance']:.3f} m, driven "
                  f"{m['driven_fp_clearance']:.3f} m; deviation max {m['max_dev']:.3f} m, mean "
-                 f"{m['mean_dev']:.3f} m; goal error {m['goal_error']:.3f} m", fontsize=8)
-    ax.legend(fontsize=8, loc="best")
+                 f"{m['mean_dev']:.3f} m; goal error {m['goal_error']:.3f} m", fontsize="medium")
+    ax.legend(loc="best")
     fig.tight_layout()
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
+
+
+LABEL_COLORS = {"baseline": "#d62728", "cbf": "#2ca02c"}
+
+
+def label_color(label, i):
+    return LABEL_COLORS.get(label, plt.get_cmap("tab10")(i % 10))
+
+
+def group_by_goal(runs, tol):
+    """runs whose plans end within tol of each other belong to the same goal"""
+    groups = []
+    for r in runs:
+        for g in groups:
+            if np.linalg.norm(g[0]["plan"][-1] - r["plan"][-1]) <= tol:
+                g.append(r)
+                break
+        else:
+            groups.append([r])
+    return groups
+
+
+def plot_goal(k, members, shown, extent, args, out):
+    """one goal: (a) plans and driven trajectories of every label over the map, (b) footprint
+    clearance along the travelled distance"""
+    from analyze_experiments import style, figsize
+    style()
+    labels = sorted({m["label"] for m in members})
+    fig, (ax, axc) = plt.subplots(1, 2, figsize=figsize(6.8, 3.0), constrained_layout=True,
+                                  gridspec_kw={"width_ratios": [1, 1.25]})
+    ax.imshow(shown, cmap="gray", vmin=0, vmax=1, extent=extent, origin="upper", interpolation="nearest")
+    for i, lab in enumerate(labels):
+        col = label_color(lab, i)
+        runs = [m for m in members if m["label"] == lab]
+        for j, m in enumerate(runs):
+            ax.plot(m["plan"][:, 0], m["plan"][:, 1], "--", color=col,
+                    label=f"{lab}: planned" if j == 0 else None)
+            ax.plot(m["driven"][:, 0], m["driven"][:, 1], "-", color=col, linewidth=1, alpha=0.7,
+                    label=f"{lab}: driven ({len(runs)}x)" if j == 0 else None)
+            axc.plot(m["plan_prof"][:, 0], m["plan_prof"][:, 1], "--", color=col,
+                     label=f"{lab}: planned" if j == 0 else None)
+            axc.plot(m["driven_s"], m["clear"], "-", color=col, linewidth=1, alpha=0.7,
+                     label=f"{lab}: driven" if j == 0 else None)
+        worst = min(runs, key=lambda m: m["clear"].min())
+        w = int(np.argmin(worst["clear"]))
+        ax.add_patch(Polygon(rectangle(*worst["driven"][w], *args.footprint), closed=True, fill=False,
+                             edgecolor=col, linewidth=1.5))
+    start, goal = members[0]["plan"][0], members[0]["plan"][-1]
+    ax.plot(*start, "o", color="gold", markeredgecolor="black", markersize=8, label="start")
+    ax.plot(*goal, "*", color="gold", markeredgecolor="black", markersize=14, label="goal")
+    pts = np.vstack([np.vstack([m["plan"], m["driven"][:, :2]]) for m in members])
+    lo, hi = pts.min(0) - 0.8, pts.max(0) + 0.8
+    half = 0.5 * max(hi - lo) * np.array([0.75, 0.75])
+    mid = 0.5 * (lo + hi)
+    lo, hi = np.minimum(lo, mid - half), np.maximum(hi, mid + half)
+    ax.set_xlim(lo[0], hi[0])
+    ax.set_ylim(lo[1], hi[1])
+    ax.set_aspect("equal")
+    ax.set_xlabel("x [m]")
+    ax.set_ylabel("y [m]")
+    ax.set_title("(a) planned and driven paths\n(outline: pose of the smallest clearance)")
+    axc.axhline(0, color="black", linewidth=1)
+    axc.set_xlabel("distance travelled [m]")
+    axc.set_ylabel("footprint clearance [m]")
+    axc.set_ylim(bottom=min(0.0, min(m["clear"].min() for m in members)) - 0.05,
+                 top=min(args.search_radius, 1.2))
+    axc.set_title("(b) footprint clearance along the path")
+    h, l = ax.get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3)
+    fig.savefig(out, dpi=300, bbox_inches="tight")
+    fig.savefig(os.path.splitext(out)[0] + ".pdf", bbox_inches="tight")
+    plt.close(fig)
+    print(f"figure: {out} (+ .pdf)")
+
+
+def goal_table(groups, out_dir):
+    """per goal and label: medians over the runs, as text and as a LaTeX table"""
+    from analyze_experiments import write_tex
+    print(f"\n{'goal':<5} {'label':<10} {'runs':>4} {'plan cl':>8} {'driven cl (min)':>16} {'drop':>7} "
+          f"{'max dev':>8} {'goal err':>8} {'contact':>7}")
+    tex = []
+    for k, members in enumerate(groups):
+        gx, gy = members[0]["plan"][-1]
+        for lab in sorted({m["label"] for m in members}):
+            runs = [m for m in members if m["label"] == lab]
+            pc = float(np.median([m["m"]["plan_fp_clearance"] for m in runs]))
+            dc = [m["m"]["driven_fp_clearance"] for m in runs]
+            drop = float(np.median([m["m"]["plan_fp_clearance"] - m["m"]["driven_fp_clearance"] for m in runs]))
+            dev = float(np.median([m["m"]["max_dev"] for m in runs]))
+            ge = float(np.median([m["m"]["goal_error"] for m in runs]))
+            contact = sum(c <= 0.0 for c in dc)
+            print(f"{k:<5} {lab:<10} {len(runs):>4} {pc:>8.3f} {np.median(dc):>8.3f} ({min(dc):.3f}) "
+                  f"{drop:>7.3f} {dev:>8.3f} {ge:>8.3f} {contact:>7}")
+            tex.append([f"{k} ({gx:.1f}, {gy:.1f})", lab, f"{len(runs)}", f"{pc:.3f}",
+                        f"{np.median(dc):.3f} ({min(dc):.3f})", f"{drop:.3f}", f"{dev:.3f}", f"{ge:.3f}", f"{contact}"])
+        tex.append("midrule")
+    if tex:
+        tex.pop()
+        write_tex(os.path.join(out_dir, "execution.tex"),
+                  "Planned vs driven footprint clearance (medians over the runs of each goal and planner).",
+                  "tab:execution", ["Goal", "Planner", "Runs", "Planned [m]", "Driven [m] (min)", "Drop [m]",
+                                    "Max dev. [m]", "Goal err. [m]", "Contacts"], tex, align="llrrrrrrr",
+                  note="Driven: footprint clearance of the recorded poses (pose estimate, not ground truth). "
+                       "Drop: planned minus driven clearance. Max dev.: largest distance of the driven positions "
+                       "from the planned path. Contacts: runs with a driven clearance $\\leq 0$.")
 
 
 def main():
@@ -187,6 +300,7 @@ def main():
     ap.add_argument("--footprint", type=float, nargs=2, default=[0.33, 0.28], metavar=("LENGTH", "WIDTH"))
     ap.add_argument("--footprint-step", type=float, default=0.3, help="spacing of drawn footprints [m]")
     ap.add_argument("--search-radius", type=float, default=2.0, help="clearances are capped at this [m]")
+    ap.add_argument("--goal-tol", type=float, default=0.3, help="plans ending this close belong to one goal [m]")
     args = ap.parse_args()
 
     grid = Grid(args.map)
@@ -194,7 +308,7 @@ def main():
     runs = sorted(f[:-len("_plan.csv")] for f in glob.glob(os.path.join(args.dir, "*_plan.csv")))
     if args.label:
         runs = [r for r in runs if os.path.basename(r).rsplit("_", 1)[0] == args.label]
-    rows = []
+    rows, data = [], []
     for run in runs:
         name = os.path.basename(run)
         plan = read(run + "_plan.csv", ["x", "y"])
@@ -206,12 +320,13 @@ def main():
         L, W = args.footprint
         clear = np.array([pose_clearance(grid, x, y, yaw, L, W, args.search_radius) for x, y, yaw in driven])
         dev = distance_to_polyline(driven[:, :2], plan)
+        prof = plan_profile(grid, plan, L, W, args.search_radius)
         m = {
             "run": name,
             "plan_length": length_of(plan),
             "driven_length": length_of(driven[:, :2]),
             "duration": driven_t[-1, 0] - driven_t[0, 0],
-            "plan_fp_clearance": plan_clearance(grid, plan, L, W, args.search_radius),
+            "plan_fp_clearance": min(args.search_radius, float(prof[:, 1].min())),
             "driven_fp_clearance": float(clear.min()),
             "max_dev": float(dev.max()),
             "mean_dev": float(dev.mean()),
@@ -219,9 +334,16 @@ def main():
         }
         rows.append(m)
         plot_run(name, plan, driven, clear, m, shown, extent, args, run + ".png")
+        steps = np.linalg.norm(np.diff(driven[:, :2], axis=0), axis=1)
+        data.append({"name": name, "label": name.rsplit("_", 1)[0], "plan": plan, "driven": driven,
+                     "clear": clear, "driven_s": np.r_[0.0, np.cumsum(steps)], "plan_prof": prof, "m": m})
 
     if not rows:
         raise SystemExit(f"no recorded runs in {args.dir}")
+    groups = group_by_goal(data, args.goal_tol)
+    for k, members in enumerate(groups):
+        plot_goal(k, members, shown, extent, args, os.path.join(args.dir, f"goal_{k}.png"))
+    goal_table(groups, args.dir)
     cols = list(rows[0])
     with open(os.path.join(args.dir, "summary.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)

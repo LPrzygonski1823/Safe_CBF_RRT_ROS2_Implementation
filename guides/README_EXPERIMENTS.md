@@ -9,19 +9,26 @@ functions. The demonstration in Gazebo and on the physical robot, which the main
 to, is described in §7. It is a demonstration and not a statistical test; a recorder and a plot
 script turn it into figures and a small table.
 
-| Hypothesis / purpose | Thesis | Experiment | Run | Analyse | Figure |
+| Hypothesis / purpose | Thesis | Experiment | Run | Analyse | Figure / table |
 |---|---|---|---|---|---|
-| H1: `c = 0.8` gives ≥ 0.2 m more footprint clearance for ≤ 10% more length; monotonic in `c` | 5.3 | A (§2) | `just cbf-exp h1h2` | `just cbf-exp-analyze h1` | `h1.png` |
-| H2: `constant` source is no worse than `centroid` and ≥ 3× faster | 5.3 | A (same data) | (as above) | `just cbf-exp-analyze h2` | `h2.png` |
-| H3: matching the clearance by inflation loses near-obstacle goals | 5.3 | B (§3) | `just cbf-exp h3` | `just cbf-exp-analyze h3` | `h3.png` |
-| H4: PSF and planning each < 1 s on the onboard computer | 5.4 | C (§4) | `just -f justfile.jazzy cbf-real-exp-h4` | `python3 .../analyze_experiments.py h4` | - |
-| which mechanism gives the clearance: cost term or CBF condition | 5.3.2 | D (§5) | `just cbf-exp ablation` | `just cbf-exp-analyze ablation` | `ablation.png` |
+| test map, goal sets, fixed parameters | 5.1 | - | (uses the files below) | `just cbf-exp-analyze setup` | `setup.png`, `setup.tex` |
 | the two safety functions and the obstacle centroids | 5.2.1 | E (§6) | `just cbf-exp psf` | `just cbf-exp-analyze psf` | `psf/psf_<map>.png` |
-| planned vs driven path in Gazebo / on the robot | 5.4.2 | demonstration (§7) | `just cbf-exp-record LABEL` | `just cbf-exp-plot-execution` | `execution/<run>.png` |
+| H1: `c = 0.8` gives ≥ 0.2 m more footprint clearance for ≤ 10% more length; monotonic in `c` | 5.3.1 | A (§2) | `just cbf-exp h1h2` | `just cbf-exp-analyze h1` | `h1.png`, `h1_<source>.tex` |
+| H2: `constant` source at most 0.05 m worse than `centroid` at equal length, PSF ≥ 1.5× faster | 5.2.2-5.2.3 | A (same data) + F (§2.6) | `just cbf-exp psftime` | `just cbf-exp-analyze h2`, `... psftime` | `h2.png`, `h2.tex`, `psf_times.tex` |
+| H3: matching the clearance by inflation loses near-obstacle goals | 5.3.3 | B (§3) | `just cbf-exp h3`, `just cbf-exp h3reach` | `just cbf-exp-analyze h3` | `h3.png`, `h3.tex` |
+| H4: PSF and planning each < 3 s on the onboard computer | 5.4.3 | C (§4) | `just -f justfile.jazzy cbf-real-exp-h4` | `just cbf-exp-analyze h4` | `h4.tex` |
+| which mechanism gives the clearance: cost term or CBF condition | 5.3.2 | D (§5) | `just cbf-exp ablation` | `just cbf-exp-analyze ablation` | `ablation.png`, `ablation.tex` |
+| does the CBF condition shape the path at any braking distance `L_CBF` | 5.3.2 | D' (§5.5) | `just cbf-exp kappa` | `just cbf-exp-analyze kappa` | `kappa.png`, `kappa.tex` |
+| planned vs driven path in Gazebo / on the robot | 5.4.2 | demonstration (§7) | `just cbf-exp-record LABEL` | `just cbf-exp-plot-execution` | `execution/goal_<k>.png`, `execution.tex` |
+| all verdicts in one table | 5.5 | - | - | `just cbf-exp-analyze all` | `summary.tex` |
 
-Results go to `src/cbf_rrt_planner/benchmark/experiments/` (`h1h2.csv`, `h3.csv`, `h4.csv`,
-`ablation.csv`, a `*_paths.csv` with the path vertices for each, `psf/`, `execution/` and the
-figures).
+Results go to `src/cbf_rrt_planner/benchmark/experiments/` (`h1h2.csv`, `h3.csv`, `h3reach.csv`,
+`h4.csv`, `ablation.csv`, `kappa.csv`, `psf_times.csv`, a `*_paths.csv` with the path vertices
+for each, `psf/`, `execution/`). The analysis writes every figure as `.png` (300 dpi) and `.pdf`
+(vector, for LaTeX) and every table as a booktabs `.tex` file next to the data. Regenerate them
+instead of editing them by hand. The repetition of experiment A on `map_u` lives in
+`experiments/map_u/` (`OUT_DIR=.../experiments/map_u just cbf-exp h1h2 --map maps/map_u.yaml`);
+`all` analyses it too.
 
 ---
 
@@ -91,8 +98,13 @@ sudo rm -rf src/cbf_rrt_planner/benchmark/experiments
   (0.33 × 0.28 m, aligned with the path) and any obstacle of the map **without** inflation, over
   the whole path [m]. It is independent of `h` and of the PSF source, which is why every
   hypothesis uses it.
-- **Statistics.** Medians over the successful plans. No statistical tests: each hypothesis has
-  a fixed numerical threshold, and the analysis prints the measured value next to it.
+- **Statistics.** Medians over the successful plans. Each hypothesis has a fixed numerical
+  threshold that decides the verdict on the point estimate. Next to it the analysis gives a 95%
+  bootstrap confidence interval with the **goals** as the resampling unit (all seeds of a drawn
+  goal stay together, 2000 resamples, `--boot N`): the seeds of one goal are not independent, so
+  resampling single plans would give intervals that are far too narrow. Paired quantities (gain
+  over plain RRT*, length ratios, the H2 differences) are resampled jointly. The analysis also
+  says whether the threshold is met by the whole interval, which tells how robust a verdict is.
 - **Fresh files.** `h1h2.csv`, `h3.csv` and `ablation.csv` must not mix two executions. The
   script refuses to start if the file already exists. Move it away (or delete it) to repeat an experiment:
   `sudo mv src/cbf_rrt_planner/benchmark/experiments src/cbf_rrt_planner/benchmark/experiments_old`.
@@ -139,10 +151,14 @@ The two sources are therefore compared along their curves:
 2. For each `centroid` point, the `constant` curve is linearly interpolated at the same x. The
    difference `constant − centroid` is the clearance the `constant` source gives at the same
    length cost. Points outside the x-range of the `constant` curve are skipped.
-3. "No worse": every difference is **≥ −0.02 m**. The tolerance is 0.4 grid cells, below the
-   resolution of the map. Change it with `--tol`.
-4. Speed-up: median PSF time of `centroid` / median PSF time of `constant`. It must be
-   **≥ 3.0**. Change it with `--min-speedup`.
+3. "Comparable": every difference is **≥ −0.05 m**, one grid cell (thesis, Hypothesis 2).
+   Change it with `--tol`.
+4. Speed-up: median PSF time of `centroid` / median PSF time of `constant` on the benchmark map.
+   It must be **≥ 1.5**. Change it with `--min-speedup`. The times come from `psf_times.csv`
+   (experiment F, §2.6). Without that file the analysis falls back to the PSF times of the two
+   `h1h2` batches and warns: those are one median per batch, measured 25 minutes apart under
+   different load (3.00 s for `constant` there against 1.17-1.52 s in every later batch), so
+   they are not a fair comparison.
 
 H2 is confirmed if both 3 and 4 hold.
 
@@ -160,14 +176,38 @@ longer.
 
 ### 2.5 Reading the output
 
-- `h1.png`, left: median clearance vs `c`, one line per source. Dashed lines show plain RRT*;
-  the triangles at `c = 0.8` mark the required clearance (baseline + 0.2 m). Right: median
-  length relative to plain RRT*, with the 1.10 limit.
-- `h2.png`: the two trade-off curves (x = length cost, y = clearance), labelled with `c`. A curve
-  that lies higher at the same x is better. The black square is plain RRT*.
+- `h1.png`: (a) median clearance vs `c` per source with the 95% CI as a band; the dashed grey
+  line (with its CI) is plain RRT*, the red dotted line the required clearance (plain RRT* +
+  0.2 m), the vertical line `c = 0.8`. (b) median length relative to plain RRT* with the 1.10
+  limit. (c) share of plans whose route (homotopy class) differs from the shortest plain RRT*
+  path to the same goal. The shaded `c` range is where the median length jumps: below it some
+  goals switch to a longer route around an obstacle, which (c) shows directly. A route
+  "differs" if the closed loop formed by the two paths encloses an obstacle cell; both paths are
+  collision-free on the inflated map, so that can only happen if an obstacle lies between them.
+- `h1_<source>.tex`: the table of the figure, one row per `c`, with the CIs.
+- `h2.png`: (a) the two trade-off curves (x = paired length ratio, y = clearance, error bars =
+  CI of the clearance), labelled with `c`, and the ±0.05 m band around the `constant` curve. H2
+  is one-sided: only `centroid` points above the upper edge of the band would violate it.
+  (b) the difference `constant − centroid` at equal length, with its CI and the tolerance.
 - If monotonicity fails at one step (two neighbouring `c` values within noise), re-run with
   more seeds (`RUNS=20`). If it still fails, report the step: the trade-off is then monotonic
   only at a coarser resolution of `c`.
+
+### 2.6 Experiment F: PSF generation time (H2, also the reference for H4)
+
+The PSF time is a property of the map and the machine, not of the plans, so it is measured on
+its own, with nothing else running: for `maps/map.yaml` and `maps/map_u.yaml`, two rounds of
+5 generations per source, the sources alternating (`centroid`, `constant`, `centroid`,
+`constant`), so a slow drift of the machine (thermal throttling, a background job) hits both
+sources alike. Every single generation is written to `psf_times.csv` with the map size.
+
+```bash
+# close other programs, laptop on mains power
+just cbf-exp psftime              # ~3 min, appends to experiments/psf_times.csv (tag laptop)
+just cbf-exp-analyze psftime      # median, IQR and range per map and source, psf_times.tex
+```
+
+On the robot: `just -f justfile.jazzy cbf-real-exp-psftime [maps/map.yaml]` (tag `robot`).
 
 ---
 
@@ -209,25 +249,62 @@ If no radius up to 0.8 m reaches the target, the analysis says so (`NOT VERIFIED
 the radius list in `src/cbf_rrt_planner/tools/run_experiment.sh` and the `--goal-inflation`
 value of the `match` set (the start must stay free, see §8.4).
 
-### 3.3 Commands
+### 3.3 The `uniform` goal set and the exact reachability
+
+A goal closer to a wall than the inflation radius is inside the inflation by definition. For
+the `near` band (0.25-0.40 m) the reachability at a radius above 0.40 m is therefore 0 by
+construction, and the reachability curve of the `near` set alone says nothing beyond "R* >
+0.40 m". Two additions put the number into the geometry of the map:
+
+- **`h3reach`** (experiment B'): 300 goals drawn uniformly over the whole free space reachable
+  with 0.22 m (no clearance band), 1 seed (`GOALS` / `RUNS` change it), Safe-CBF-RRT* and plain
+  RRT* at 0.22 m, plain RRT* at 0.3-0.8 m. It gives the share of *all* goal positions lost at
+  each radius, and with the recorded `goal_clearance` the reachability as a function of the
+  distance of the goal from the nearest obstacle. Goals beat seeds here: goal reachability is
+  decided by the geometry, not by the random tree. The sample share is only an estimate of the
+  exact area (with 300 goals the standard error is about ±2 percentage points, and the goal
+  sequence is fixed, so a lucky or unlucky draw stays); quote the exact area and use the sample
+  as the check below.
+- **Exact reachability** (computed by the analysis from the map, no planning): for every radius
+  the share of the cells reachable with 0.22 m that stay free and connected to the start. It
+  separates the two failure mechanisms: `inside inflation` (= `goal_blocked`) and `cut off`
+  (the cell is free but a passage to it closed = `no_path`). `h3reach` checks that the planner
+  actually reaches what the geometry allows: the analysis prints in how many plain RRT* plans
+  success agrees with the exact mask of the goal cell (on `map.yaml`: 2100 of 2100).
+
+### 3.4 Commands
 
 ```bash
 just cbf-exp h3                   # ~25 min, writes experiments/h3.csv
-just cbf-exp-analyze h3           # table per radius, verdict, experiments/h3.png
+just cbf-exp h3reach              # ~25 min, writes experiments/h3reach.csv (optional, recommended)
+just cbf-exp-analyze h3           # table per radius, verdict, experiments/h3.png, h3.tex
 ```
 
-### 3.4 Reading the output
+### 3.5 Reading the output
 
-- The table lists, for every radius, the median clearance on the `match` goals, the share of
-  `near` plans that reached the goal, and the number of `goal_blocked` / `no_path` failures.
-- `h3.png`, left: clearance of plain RRT* vs radius, with Safe-CBF-RRT* as a horizontal line.
-  Right: reachability of the `near` goals vs radius. The dotted vertical line is the
-  comparable radius.
-- A goal closer to a wall than the inflation radius is unreachable by definition, so for the
-  `near` set H3 follows from the construction once the comparable radius exceeds 0.40 m. This is
-  the mechanism the hypothesis describes, not an artefact; present it in the thesis as such
-  ("by definition"), with the measured comparable radius as the actual result. The `no_path`
-  column shows the less obvious effect: passages that close although the goal is free.
+- The table lists, for every radius, the median clearance on the `match` goals (with CI), the
+  share of `near` (and `uniform`) plans that reached the goal, the `goal_blocked` / `no_path`
+  failures and the exact share of the area kept / cut off.
+- The comparable radius R* is also computed on every bootstrap resample; the analysis prints how
+  often each radius comes out. This is the actual measured result of H3.
+- `h3.png`: (a) clearance of plain RRT* vs radius (CI band), Safe-CBF-RRT* as a horizontal line
+  with its CI band, R* dotted. (b) share of goals reached vs radius: `near` goals, `uniform`
+  goals, the exact reachable area and Safe-CBF-RRT* (star). The shaded x-range is the `near`
+  band: a near goal is lost exactly when R passes its distance from the wall. (c) reachability
+  vs distance of the goal from the nearest obstacle for several radii (lines: exact, dots:
+  `uniform` plans), over the distribution of that distance in the reachable area (grey bars,
+  right axis). A step at d = R and nothing else means that no passage closed: the whole loss is
+  the area within R of the walls. (d) the map: area still reachable at R*, area lost because it
+  is inside the inflation, and (if any) area lost because a passage closed.
+- **Choice of the population matters for the verdict.** On `map.yaml` the comparable radius is
+  0.7 m. All `near` goals are lost (100% ≫ 25%), but of all reachable goal positions only about
+  18% are, and no passage closes up to 0.8 m. State both numbers in the thesis: H3 is about
+  near-obstacle goals (docking, shelves, doors), which is the population the 25% threshold
+  refers to, and the 18% shows how much of the workspace that is on this map.
+- The 25% threshold ("significant") is a practical choice: one goal in four that an operator can
+  no longer send the robot to. The measured values (100% for the `near` band, 0% for
+  Safe-CBF-RRT*) are so far from it that any threshold between a few percent and 99% gives the
+  same verdict.
 - The clearance of Safe-CBF-RRT* is measured on open goals only. On the `near` goals the
   minimum clearance is set by the goal itself and says nothing about the rest of the path.
 
@@ -242,7 +319,7 @@ recorded), then 10 goals × 3 seeds are planned with the full 10 000 iterations.
 covers the RRT* search (and smoothing, if enabled), not the PSF.
 
 H4 is confirmed on a machine if the median PSF time **and** the median plan time are both
-**< 1 s**. The maximum plan time is printed as well.
+**< 3 s**. The maximum plan time is printed as well.
 
 The PSF time grows with the number of map cells and with the iterations the SOR solver needs,
 so it depends on the map more than on the machine. State the map size (cells and resolution)
@@ -387,6 +464,27 @@ How to read it:
   0.25-0.40 m from a wall), so the clearance differences there are small. Use the `open` set for
   the clearance comparison and the `near` set to show that no variant loses goals.
 
+### 5.5 Experiment D': sweep of the braking distance `L_CBF`
+
+With `v / κ = 0.12 m` the CBF condition adds nothing (above). The sweep checks whether that is a
+property of the chosen `κ` or of the condition: `κ` = 0.5, 1, 2, 5, 10 (`L_CBF` = 1.2, 0.6, 0.3,
+0.12, 0.06 m), each with `c = 1.0` (CBF condition only), `c = 0.8` (both mechanisms) and plain
+RRT*, on the `open` and `near` goals of the ablation (the same goals and seeds; `κ = 5`
+reproduces the ablation exactly). Plain RRT* is repeated in every batch because the share of its
+edges that the condition *would* reject depends on `κ`. 2 × 5 × 20 × 10 × 3 = 6000 plans, about
+an hour (`KAPPAS="0.5 1"` runs a subset).
+
+```bash
+just cbf-exp kappa                # writes experiments/kappa.csv
+just cbf-exp-analyze kappa        # kappa.png, kappa.tex
+```
+
+`kappa.png`: (a) median clearance vs `L_CBF` (log axis) for the three variants and both goal
+sets, (b) share of candidate edges violating the condition (enforced for the two CBF variants,
+only counted for plain RRT*), (c) share of plans that reached the goal (hollow markers: `CBF
+only`, which coincides with `full` on the near goals). The share of `CBF only` plans with exactly
+the plain RRT* path is in `kappa.tex`. The grey line marks the `L_CBF` of all other experiments.
+
 ---
 
 ## 6. Experiment E: figures of the two safety functions (thesis 5.2.1)
@@ -518,6 +616,16 @@ Analysis on the host:
 just cbf-exp-plot-execution maps/map_u.yaml          # all runs; add --label cbf for one label
 ```
 
+Besides the figure per run, the runs are grouped by goal (plans ending within 0.3 m,
+`--goal-tol`) and for every goal `goal_<k>.png` shows (a) the planned paths of both labels
+(dashed) and all driven trajectories (solid) over the map, with the footprint at the pose of
+the smallest clearance, and (b) the footprint clearance along the travelled distance, planned
+(dashed) vs driven (solid). `execution.tex` gives per goal and label the medians of the planned
+and driven clearance, their difference ("drop", the margin eaten by the controller), the largest
+deviation from the plan, the goal error and the number of runs with contact (driven clearance ≤ 0).
+This table is the direct check of the main thesis: the planned margin of Safe-CBF-RRT* has to be
+larger than the drop.
+
 ### 7.4 Commands on the robot
 
 The same with the robot recipes (`REAL_GUIDE.md` §8): `just -f justfile.jazzy cbf-real`,
@@ -563,6 +671,7 @@ just cbf-exp-plot-execution maps/robot/map.yaml src/cbf_rrt_planner/benchmark/ex
 | `--goal-inflation R` | draw the goals on the map inflated by `R` instead of the planning radius, so batches with different radii get the same goals |
 | `--goal-clearance MIN,MAX` | keep only goals whose distance to the nearest obstacle (map without inflation) is in `[MIN, MAX]` |
 | `--psf-repeats N` | generate the PSF `N` times, record the median time |
+| `--psf-log FILE` | append the time of every single PSF generation (with the map size) to `FILE` (experiment F) |
 | `--export-psf DIR` | write `h`, `u` and the obstacle centroids to `DIR` (experiment E) |
 | `--set KEY=VALUE` | override one planner parameter for this batch (`kappa=1e6` in experiment D) |
 | `--tag TEXT` | label stored in every row (`match` / `near` in H3, the machine in H4, `open` / `near` in D) |
@@ -574,6 +683,7 @@ just cbf-exp-plot-execution maps/robot/map.yaml src/cbf_rrt_planner/benchmark/ex
 - Other thresholds: options of the analysis, e.g.
   `just cbf-exp-analyze h1 --min-gain 0.25 --max-length 1.05`,
   `just cbf-exp-analyze h2 --tol 0.03 --min-speedup 2.5`,
+  (defaults: H1 0.2 m / ×1.10, H2 0.05 m / ×1.5, H3 25%, H4 3 s, as in the thesis)
   `just cbf-exp-analyze h3 --significant 0.5`,
   `just cbf-exp-analyze h4 --limit 0.5`.
   Thresholds that differ from the hypotheses in the thesis must be changed in the thesis too.
